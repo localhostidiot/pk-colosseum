@@ -1,15 +1,19 @@
 # PK Colosseum
 
-Experimental native ARM64 recompilation for the GKD Pixel 2 running ZyperOS.
+Experimental native ARM64 recompilation for the GKD Pixel 2 running ZyperOS, also tested on the Anbernic RG28XX running muOS.
 
-**Status (2026-12-25):** playable campaign test build, not a full-game release. This page documents the work only; the port, original game data, executable, saves, generated code and movie caches are not distributed here. No affiliation with the original game's publishers is implied.
+**Status (2026-12-25):** playable campaign test build, not a full-game release. This repository documents the work and includes a source-only controller-overlay patch; the port itself, original game data, executable, saves, generated code and movie caches are not distributed here. No affiliation with the original game's publishers is implied.
 
 ## What works
 
 - Native ARM64 game code using Gekko recompilation and the Starlet runtime, not a conventional GameCube CPU emulator.
 - Physical handheld display, controls, title/menu, save-card creation and reload, story opening, campaign exploration, dialogue, shops and double battles.
-- D-pad mapped to analog movement by default, with a modifier for the original digital D-pad.
+- D-pad mapped to analog movement by default, with L2 for the original digital D-pad. The RG28XX overlay allows individual A/B/X/Y/L/R/Z remapping, swapping default analog/digital directions, and a clean Quit Game action.
 - Full native-resolution graphics with corrected indexed texture palettes and adaptive draw admission targeting 30 FPS.
+
+## RG28XX controller support
+
+The port was physically playtested on **Anbernic RG28XX / muOS** by the owner, who reported mixed controls. The final controller-overlay update was installed and verified on the RG28XX microSD card; host and ARM64 functional tests passed. Final physical button/quit validation is pending. Existing GKD control settings are unchanged. See [the RG28XX source patch, installation guidance and test evidence](research/rg28xx-controller-overlay/README.md). These tests are not RG28XX frame-rate benchmarks.
 
 ## Measured performance
 
@@ -37,10 +41,12 @@ Town exploration can still have short movement jumps even at essentially full ga
 
 - [Gekko recompilation](https://github.com/Producdevity/gekko-recomp) — PowerPC-to-native recompilation.
 - [Starlet](https://github.com/Producdevity/starlet) — runtime, graphics and DSP/audio implementation.
+- [SBC Port Overlay](https://github.com/Producdevity/sbc-port-overlay) — original MIT-licensed overlay; [RG28XX controller changes](research/rg28xx-controller-overlay/README.md) retain its license.
+- [muOS](https://muos.dev/) — RG28XX handheld operating system.
 - [SBC handheld development skill](https://github.com/Producdevity/sbc-handheld-development-skill) — handheld development and testing workflow.
 - [dougchansan/pkmn-colosseum](https://github.com/dougchansan/pkmn-colosseum) — revision-matched reverse-engineering reference.
 - [ZyperOS](https://github.com/tarikbc/ZyperOS) — handheld operating system.
 - [Tales of Symphonia recomp](https://github.com/localhostidiot/tales-of-symphonia-recomp) and [Custom Robo](https://github.com/localhostidiot/custo-robot) — related porting and performance research.
 
-Game rights remain with their respective owners. This is a documentation-only project page, not a download or installation package.
+Game rights remain with their respective owners. This is a documentation and source-patch project, not a downloadable game or installation package.
 
