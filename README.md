@@ -25,7 +25,7 @@ Copy the **contents of the new staging directory** `~/pk-port` to the games SD p
 
 ## RG28XX controller support
 
-The port was physically playtested on **Anbernic RG28XX / muOS** by the owner, who reported mixed controls. The final controller-overlay update was installed and verified on the RG28XX microSD card; host and ARM64 functional tests passed. Final physical button/quit validation is pending. Existing GKD control settings are unchanged. See [the RG28XX source patch, installation guidance and test evidence](research/rg28xx-controller-overlay/README.md). These tests are not RG28XX frame-rate benchmarks.
+The port was physically playtested on **Anbernic RG28XX / muOS** by the owner, who reported mixed controls. The final controller-overlay update was installed and verified on the RG28XX microSD card; host and ARM64 functional tests passed. The owner confirmed the Menu button opens the overlay using the Retro control scheme on RG28XX. Full physical remapping/quit validation remains pending. Existing GKD control settings are unchanged. See [the RG28XX source patch, installation guidance and test evidence](research/rg28xx-controller-overlay/README.md). These tests are not RG28XX frame-rate benchmarks.
 
 ## Measured performance
 

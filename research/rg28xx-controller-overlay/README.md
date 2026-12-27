@@ -6,7 +6,7 @@ The changes were prepared for the **Anbernic RG28XX running muOS**; the existing
 
 ## Controller menu
 
-Tap Menu/Guide to open the overlay. If the RG28XX firmware mapping does not expose Guide, hold **L2 and tap Select** (not Start). Then open **Overlay → Remap Buttons**. Select a GameCube A/B/X/Y/L/R/Z action and press the desired physical face or shoulder button. An already-assigned physical button swaps with the previous assignment, preventing duplicates. Apply saves a per-game overlay configuration; Reset restores defaults in the draft and Cancel discards pending changes.
+Select the **Retro** control scheme on RG28XX and tap Menu/Guide to open the overlay (physically confirmed by the owner). If the RG28XX firmware mapping does not expose Guide, hold **L2 and tap Select** (not Start). Then open **Overlay → Remap Buttons**. Select a GameCube A/B/X/Y/L/R/Z action and press the desired physical face or shoulder button. An already-assigned physical button swaps with the previous assignment, preventing duplicates. Apply saves a per-game overlay configuration; Reset restores defaults in the draft and Cancel discards pending changes.
 
 The **D-pad / Analog** row follows Game Z. Analog is the default (hold L2 temporarily for GameCube digital D-pad); selecting Digital reverses the behavior (hold L2 temporarily for analog movement). The overlay always uses raw direction/navigation inputs and system/exit controls remain reserved. The main Overlay tab also has **Quit Game**, which delivers SDL_QUIT to the existing normal game shutdown path instead of force-killing the process.
 
@@ -24,7 +24,7 @@ Use a target ARM64 compiler/sysroot and SDL2/GLES appropriate for muOS. Do not u
 
 ## Validation scope
 
-- Earlier RG28XX muOS builds were physically playtested by the owner, who reported mixed controls. The final mapping/quit update and subsequent direction-toggle update were installed and checksum-verified on the RG28XX microSD card; final physical handheld confirmation of these changes is still pending.
+- Earlier RG28XX muOS builds were physically playtested by the owner, who reported mixed controls. The final mapping/quit update and subsequent direction-toggle update were installed and checksum-verified on the RG28XX microSD card; the owner has physically confirmed that Menu opens the overlay under the Retro control scheme; complete physical mapping/quit validation remains pending.
 - Host overlay suite: all eight tests passed, including 100,000 randomized one-to-one assignment operations, config migration, persistence, resetting, cancelling and quit request handling.
 - ARM64 core regression and synthetic SDL2/GLES event/polling fixture passed under QEMU, including physical button capture, R2 mapping, D-pad/L2 mode swap and normal SDL_QUIT delivery.
 - 64 combinations of directional input, L2 held/released and mode selection were exercised against both actual title-specific GameCube input conversions. Analog and digital movement were mutually exclusive.
@@ -40,4 +40,4 @@ The private native game executable is unchanged. Build the patched overlay as an
 
 The extra PK-only patch is opt-in: set `SPO_PK_MENU_FALLBACK=1` on the game process, alongside `SPO_CONFIG`, `SPO_PORT_NAME`, and the single overlay preload. Set `SPO_SECOND_SCREEN=off` for the single-screen RG28XX. Source the normal muOS PortMaster control setup and preserve its SDL controller database. Menu/Guide continues to work; when unavailable, hold L2 and tap Select. Select is consumed only for this chord; Start+Select quit is unchanged. The game binary is not modified.
 
-The ARM64 SDL2/GLES fixture `test-pk-menu-fallback.c` passes fallback opening, physical X/R2 capture, saved mapping, event and polling conversions, the 16000 L2 threshold, and a normal Guide-opened Quit Game. The RG28XX physical button test is still pending.
+The ARM64 SDL2/GLES fixture `test-pk-menu-fallback.c` passes fallback opening, physical X/R2 capture, saved mapping, event and polling conversions, the 16000 L2 threshold, and a normal Guide-opened Quit Game. The owner physically confirmed Menu opens the overlay under the Retro control scheme; the fallback chord and complete remapping/quit behavior have not yet been physically verified.
