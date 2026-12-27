@@ -220,7 +220,7 @@ def main():
             disc, cfg, extra = "disc.iso", "colosseum.cfg", ""
             if args.overlay:
                 copy_file(args.overlay, root / "controller-overlay.so")
-                extra = ('export SPO_CONFIG="$root/overlay.ini" SPO_PORT_NAME="PK Colosseum"\n'
+                extra = ('export SPO_CONFIG="$root/overlay.ini" SPO_PORT_NAME="PK Colosseum" SPO_SECOND_SCREEN=off SPO_PK_MENU_FALLBACK=1\n'
                          'export LD_PRELOAD="$root/controller-overlay.so${LD_PRELOAD:+:$LD_PRELOAD}"')
         if args.device == "gkd-pixel2":
             extra += "\nexport SDL_GAMECONTROLLERCONFIG='19000000010000000221000000010000,gkd_pixel2_joypad,a:b0,b:b1,x:b3,y:b2,back:b8,start:b9,leftshoulder:b4,rightshoulder:b5,dpup:b10,dpdown:b11,dpleft:b12,dpright:b13,lefttrigger:b6,righttrigger:b7,-lefty:b10,+lefty:b11,-leftx:b12,+leftx:b13,crc:d243,platform:Linux,'"

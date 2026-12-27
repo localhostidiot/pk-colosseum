@@ -1,0 +1,64 @@
+--- a/shim/preload.c
++++ b/shim/preload.c
+@@ -42,6 +42,33 @@
+ static void *resolve(const char *name, void *user) {
+     (void)user;
+     return SDL_GL_GetProcAddress(name);
++}
++/* PK/RG28XX fallback for a firmware/controller database without Guide. L2+Select
++   is independent of Start+Select quit, and its Select event is consumed. */
++static int pk_fallback;
++static int left_trigger_raw;
++static SDL_JoystickID left_trigger_id = -1, fallback_select_id = -1;
++extern void spo_set_open(int);
++static int route_event(SDL_Event *event) {
++    if (pk_fallback && event) {
++        if (event->type == SDL_CONTROLLERAXISMOTION && event->caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT) {
++            left_trigger_id = event->caxis.which;
++            left_trigger_raw = event->caxis.value;
++        } else if (event->type == SDL_CONTROLLERBUTTONDOWN && event->cbutton.button == SDL_CONTROLLER_BUTTON_BACK &&
++                   event->cbutton.which == left_trigger_id && left_trigger_raw > 16000) {
++            fallback_select_id = event->cbutton.which;
++            spo_set_open(!spo_menu_is_open());
++            return 1;
++        } else if (event->type == SDL_CONTROLLERBUTTONUP && event->cbutton.button == SDL_CONTROLLER_BUTTON_BACK &&
++                   event->cbutton.which == fallback_select_id) {
++            fallback_select_id = -1;
++            return 1;
++        } else if (event->type == SDL_CONTROLLERDEVICEREMOVED && event->cdevice.which == left_trigger_id) {
++            left_trigger_id = fallback_select_id = -1;
++            left_trigger_raw = 0;
++        }
++    }
++    return spo_handle_sdl_event(event);
+ }
+ static void save_config(void) {
+     if (state == 1 && spo_config_dirty())
+@@ -69,7 +96,9 @@
+     game_window = window;
+     game_thread = pthread_self();
+     atexit(save_config);
++    pk_fallback = getenv("SPO_PK_MENU_FALLBACK") != NULL;
+     state = 1;
++    fprintf(stderr, "spo: overlay ready; tap Menu/Guide%s\n", pk_fallback ? " or hold L2 + tap Select" : "");
+ }
+ static void draw(SDL_Window *window) {
+     if (!state && SDL_GL_GetCurrentContext())
+@@ -126,7 +155,7 @@
+     int r;
+     NEXT(poll_fn, "SDL_PollEvent");
+     depth++;
+-    while ((r = fn(event)) && event && state == 1 && spo_handle_sdl_event(event))
++    while ((r = fn(event)) && event && state == 1 && route_event(event))
+         ;
+     depth--;
+     if (r && !depth && state == 1)
+@@ -138,7 +167,7 @@
+     Uint32 end = SDL_GetTicks() + (Uint32)timeout;
+     NEXT(wait_fn, "SDL_WaitEventTimeout");
+     depth++;
+-    while ((r = fn(event, timeout)) && event && state == 1 && spo_handle_sdl_event(event)) {
++    while ((r = fn(event, timeout)) && event && state == 1 && route_event(event)) {
+         if (timeout < 0)
+             continue;
+         if ((Sint32)(end - SDL_GetTicks()) <= 0) {

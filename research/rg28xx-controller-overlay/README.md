@@ -6,7 +6,7 @@ The changes were prepared for the **Anbernic RG28XX running muOS**; the existing
 
 ## Controller menu
 
-Open **Overlay → Remap Buttons**. Select a GameCube A/B/X/Y/L/R/Z action and press the desired physical face or shoulder button. An already-assigned physical button swaps with the previous assignment, preventing duplicates. Apply saves a per-game overlay configuration; Reset restores defaults in the draft and Cancel discards pending changes.
+Tap Menu/Guide to open the overlay. If the RG28XX firmware mapping does not expose Guide, hold **L2 and tap Select** (not Start). Then open **Overlay → Remap Buttons**. Select a GameCube A/B/X/Y/L/R/Z action and press the desired physical face or shoulder button. An already-assigned physical button swaps with the previous assignment, preventing duplicates. Apply saves a per-game overlay configuration; Reset restores defaults in the draft and Cancel discards pending changes.
 
 The **D-pad / Analog** row follows Game Z. Analog is the default (hold L2 temporarily for GameCube digital D-pad); selecting Digital reverses the behavior (hold L2 temporarily for analog movement). The overlay always uses raw direction/navigation inputs and system/exit controls remain reserved. The main Overlay tab also has **Quit Game**, which delivers SDL_QUIT to the existing normal game shutdown path instead of force-killing the process.
 
@@ -15,6 +15,7 @@ The **D-pad / Analog** row follows Game Z. Analog is the default (hold L2 tempor
 Check out the exact upstream overlay revision above, then from its root:
 
     git apply /path/to/spo-button-remap-quit-dpad.patch
+    git apply /path/to/spo-pk-menu-fallback.patch
     cmake -S . -B build -G Ninja -DSPO_BUILD_TESTS=ON -DSPO_BUILD_PRELOAD=ON
     cmake --build build
     ctest --test-dir build --output-on-failure
@@ -34,3 +35,9 @@ Original game assets, game executables, translated game code, ROMs, disc/movie c
 ## PK Colosseum local integration
 
 The private native game executable is unchanged. Build the patched overlay as an SDL2 preload shim (SPO_BUILD_PRELOAD=ON, with target SDL2 headers available) for RG28XX muOS. In the **RG28XX-specific** launcher, place the locally built library in the port directory and scope the preload to the game process only. Preserve existing arguments, caches, saves and other environment settings. Add the locally built shim to the game process's LD_PRELOAD list, preserving any unrelated libraries. Set SPO_CONFIG to a writable per-game overlay.ini in the port's release/conf directory; SPO_PORT_NAME to PK Colosseum. Do not preload two overlay libraries. The patch converts right-trigger/button events and polling, and flips L2 directional-mode selection for the existing native frontend. It does not modify or distribute the game executable. The GKD launcher is unchanged.
+
+### Missing Guide button fallback
+
+The extra PK-only patch is opt-in: set `SPO_PK_MENU_FALLBACK=1` on the game process, alongside `SPO_CONFIG`, `SPO_PORT_NAME`, and the single overlay preload. Set `SPO_SECOND_SCREEN=off` for the single-screen RG28XX. Source the normal muOS PortMaster control setup and preserve its SDL controller database. Menu/Guide continues to work; when unavailable, hold L2 and tap Select. Select is consumed only for this chord; Start+Select quit is unchanged. The game binary is not modified.
+
+The ARM64 SDL2/GLES fixture `test-pk-menu-fallback.c` passes fallback opening, physical X/R2 capture, saved mapping, event and polling conversions, the 16000 L2 threshold, and a normal Guide-opened Quit Game. The RG28XX physical button test is still pending.
