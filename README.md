@@ -4,6 +4,18 @@ Experimental native ARM64 recompilation for the GKD Pixel 2 running ZyperOS, als
 
 **Status (2026-12-25):** playable campaign test build, not a full-game release. This repository documents the work and includes a source-only controller-overlay patch; the port itself, original game data, executable, saves, generated code and movie caches are not distributed here. No affiliation with the original game's publishers is implied.
 
+## Quick start (your existing locally built port and game)
+
+**Important:** this repository does not currently contain the complete title-specific runtime source or distribute a compiled game runtime. There is no supported from-disc-only build from this repository yet. The setup script makes a local staging package for anyone who already has a compatible, locally compiled ARM64 PK Colosseum runtime and its matching configuration. See the linked Gekko Recomp and Starlet projects for upstream development; the generic upstream code alone does not replace the title-specific bridge/patches.
+
+From a clone of this repository, with Python 3 installed:
+
+    python3 tools/setup_port.py --disc ~/games/colosseum.iso --runtime ~/my-local-build/pokemon-colosseum --config ~/my-local-build/colosseum.cfg --output ~/pk-port --device gkd-pixel2
+
+Supply your own full-size raw USA GC6E01 revision 0 ISO. If you have RVZ, convert your own copy to ISO first. The script validates the header, file size and ARM64 binary type, requires a matching local config, creates a private new `Ports` tree, and refuses existing output paths. It will not download a game, runtime, movie cache or save. Add `--check` for input validation alone. For RG28XX use `--device rg28xx`; optionally include `--overlay /path/to/your/locally-built/libspo_preload.so` from the [overlay build instructions](research/rg28xx-controller-overlay/README.md). The overlay is restricted to RG28XX, not the GKD. Do not preload two overlay libraries.
+
+Copy the **contents** of `~/pk-port/Ports` into the handheld's configured Ports launch-script directory (ZyperOS `Roms/Ports`); keep the .sh launcher beside its data folder. Open **PK Colosseum**. Translation and shader warming occur locally; the optional private movie cache is not bundled. This stages a newly built/owned runtime, not an identical copy of the private optimized device build; compatibility depends on that runtime and the firmware. Do not publish the staged files, disc, caches, game executable or saves.
+
 ## What works
 
 - Native ARM64 game code using Gekko recompilation and the Starlet runtime, not a conventional GameCube CPU emulator.
