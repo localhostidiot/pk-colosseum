@@ -2,6 +2,8 @@
 
 Experimental native ARM64 recompilation for the GKD Pixel 2 running ZyperOS, also tested on the Anbernic RG28XX running muOS.
 
+**Upstream credits:** [Producdevity / Gekko Recomp](https://github.com/Producdevity/gekko-recomp) and [Starlet](https://github.com/Producdevity/starlet) provide the core recompiler and runtime. Development and handheld testing guidance comes from [SBC Handheld Development Skill](https://github.com/Producdevity/sbc-handheld-development-skill). The controller overlay work builds on [SBC Port Overlay](https://github.com/Producdevity/sbc-port-overlay).
+
 **Status (2026-12-25):** playable campaign test build, not a full-game release. This repository documents the work and includes a source-only controller-overlay patch; the port itself, original game data, executable, saves, generated code and movie caches are not distributed here. No affiliation with the original game's publishers is implied.
 
 ## Quick start (your existing locally built port and game)
