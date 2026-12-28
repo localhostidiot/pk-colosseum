@@ -1,0 +1,486 @@
+diff --git a/backend/include/gcbe/blob.h b/backend/include/gcbe/blob.h
+index e1e8624..9f3f556 100644
+--- a/backend/include/gcbe/blob.h
++++ b/backend/include/gcbe/blob.h
+@@ -7,7 +7,7 @@
+ #define GCBE_MAGIC 0x45424347u /* "GCBE" */
+ #define GCBE_VERSION 1u
+ /* Bump whenever generated code changes: images from another translator are translated again. */
+-#define GCBE_TRANSLATOR 43u
++#define GCBE_TRANSLATOR 44u
+ 
+ /* DISCOVERED: the functions were found in the DOL, without a symbol list.
+    ZERO_MEM: guest addresses are host addresses (gcrt::memory_zero_based). */
+diff --git a/frontend/src/frontend.cpp b/frontend/src/frontend.cpp
+index 284f8f4..4d77951 100644
+--- a/frontend/src/frontend.cpp
++++ b/frontend/src/frontend.cpp
+@@ -1,4 +1,6 @@
+ #include "gcrt/frontend.hpp"
++#include "pixel2_controls.hpp"
++#include <fstream>
+ 
+ #include "gcrt/bytes.hpp"
+ #include "gcrt/devices.hpp"
+@@ -367,6 +369,11 @@ struct Display {
+     Display(const char* title, bool windowed) {
+         if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER | SDL_INIT_AUDIO) != 0)
+             fatal("SDL_Init: %s", SDL_GetError());
++        const char* driver = SDL_GetCurrentVideoDriver();
++        log("Display: SDL video driver %s%c", driver ? driver : "unknown",10);
++        if (std::getenv("COLO_REQUIRE_PHYSICAL_DISPLAY") &&
++            (!driver || !std::strcmp(driver, "offscreen") || !std::strcmp(driver, "dummy")))
++            fatal("Physical display unavailable: SDL selected %s; use the firmware video library.", driver ? driver : "unknown");
+         SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
+@@ -398,7 +405,11 @@ struct Audio {
+     void push(const std::int16_t* samples, std::size_t frames, unsigned rate) {
+         if (!output.is_open() || output.sample_rate() != rate) {
+             output.close();
+-            output.open_push(rate);
++            unsigned ms=120;
++            if(const char* e=std::getenv("COLO_AUDIO_BUFFER_MS")) {
++                auto v=std::strtoul(e,nullptr,10); if(v>=120 && v<=240) ms=unsigned(v);
++            }
++            output.open_push(rate,ms);
+             if (const std::string error = output.device_error(); !error.empty() && !reported) {
+                 log("Audio: %s\n", error.c_str());
+                 reported = true;
+@@ -410,6 +421,9 @@ struct Audio {
+ 
+ struct Pads {
+     InputScript script;
++    InputScript qa_live;
++    const char* qa_pad_file = std::getenv("COLO_QA_PAD_FILE");
++    std::uint64_t qa_pad_read = 0;
+     // --nav PLAN: port 0 follows a route plan (tools/nav.hpp).
+     gcnav::Controller nav;
+     bool navigating = false;
+@@ -456,6 +470,19 @@ struct Pads {
+         p = sampled;
+         if (navigating) nav.apply((now_ns() - start) / 1e9, p);
+         else if (script.active()) script.apply((now_ns() - start) / 1e9, p);
++        if (qa_pad_file) {
++            const auto now = now_ns();
++            if(now - qa_pad_read >= 75'000'000ull) {
++                qa_pad_read = now;
++                std::ifstream file(qa_pad_file);
++                std::string contents, error;
++                if(std::getline(file,contents) && !contents.empty()) {
++                    InputScript next;
++                    if(next.parse("0:" + contents,error)) qa_live = std::move(next);
++                }
++            }
++            qa_live.apply(0.0,p);
++        }
+         if (adjust) adjust(p);
+         return p;
+     }
+@@ -473,7 +500,10 @@ struct Pads {
+         if (overlay::captured()) return p;
+ #endif
+         static const starlet::host::GameCubeMapping layout = mapping();
+-        const auto pad = starlet::host::to_gamecube(controllers->state(0), layout);
++        const auto source = controllers->state(0);
++        static const bool pixel = std::getenv("GCRT_PIXEL2") != nullptr;
++        if (pixel && pixel2::exit_chord(source)) { starlet::host::request_quit(); return p; }
++        const auto pad = pixel ? pixel2::pad(source) : starlet::host::to_gamecube(source, layout);
+         std::uint16_t b = pad.buttons;
+         p.stick_x = static_cast<std::uint8_t>(128 + pad.stick_x);
+         p.stick_y = static_cast<std::uint8_t>(128 + pad.stick_y);
+@@ -739,6 +769,12 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+     limits.efb.height = game.efb_height;
+     if (game.queued_tasks) limits.queued_tasks = game.queued_tasks;
+     limits.direct.shading = std::getenv("GCRT_SHADING_EXACT") ? sg::DirectShading::exact : sg::DirectShading::fast;
++    // Diagnostic only: lower EFB resolution may alter copy/readback fidelity.
++    // Do not enable in the player's launch script without image comparison.
++    if(std::getenv("COLO_HALF_RES") && limits.direct.shading==sg::DirectShading::fast) {
++        limits.render_divisor=2;
++        log("Colosseum: diagnostic half-resolution EFB%c",10);
++    }
+     // Recompiled code writes guest RAM without telling the renderer.
+     limits.direct.stamp_resident_copies = true;
+     // Token handlers test single pixels (Sunshine: Mario's visibility marker, the sun's depth).
+@@ -844,7 +880,26 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+     static bool sampling = false;
+     options.retrace = [&, seconds, capture, capture_every, profile, profile_from, profile_gx, profile_gl](std::uint32_t xfb,
+                                                                                                            std::uint64_t field) {
+-        if (profile && !sampling && now_ns() - stats.start >= static_cast<std::uint64_t>(profile_from * 1e9)) {
++        // QA-only live sampler trigger. A marker file lets a test begin at the
++        // actual battle screen rather than guessing when menu navigation finishes.
++        static const char* qa_profile = std::getenv("COLO_QA_PROFILE_FILE");
++        static std::string prior_profile_command;
++        bool qa_start = false;
++        if (profile && qa_profile && field % 60 == 0) {
++            std::ifstream file(qa_profile);
++            std::string command;
++            if (std::getline(file,command) && command!=prior_profile_command) {
++                prior_profile_command=command;
++                if (command=="start") qa_start=true;
++                else if (sampling && command=="reset") { sampler_reset(); log("Colosseum QA: profile reset\n"); }
++                else if (sampling && command=="dump") {
++                    sampler_report(40);
++                    if (!capture.empty()) sampler_dump(capture+"/samples.txt");
++                    log("Colosseum QA: profile dumped\n");
++                }
++            }
++        }
++        if (profile && !sampling && (qa_start || now_ns() - stats.start >= static_cast<std::uint64_t>(profile_from * 1e9))) {
+             // The sampler follows the thread that starts it.
+             if (profile_gl && gl_known) sampler_start_thread(gl_pthread, 1000);
+             else if (profile_gx && gx_thread) gx_post([] { sampler_start(1000); });
+diff --git a/recompiler/a64_backend.cpp b/recompiler/a64_backend.cpp
+index 9edd537..9f88c7f 100644
+--- a/recompiler/a64_backend.cpp
++++ b/recompiler/a64_backend.cpp
+@@ -3773,7 +3773,12 @@ void Compiler::emit_switch(std::uint32_t pc) {
+             if ((need_s >> f) & 1) { widen_home(f); widened_ |= 1u << f; }
+         std::uint32_t lo = cases.front(), hi = cases.back();
+         std::uint32_t count = (hi - lo) / 4 + 1;
+-        if (cases.size() <= 4 || count > 4 * cases.size() + 64) {
++        // Large sparse switches otherwise execute a long chain of host
++        // comparisons for every dispatch. A bounded address-index table is exact:
++        // gaps and out-of-range or unaligned CTR values use the original fallback.
++        const bool bounded_large_switch = cases.size() >= 16 && count <= 4096 &&
++                                          count <= 16 * cases.size() + 64;
++        if (cases.size() <= 4 || (count > 4 * cases.size() + 64 && !bounded_large_switch)) {
+             for (auto c : cases) {
+                 a_.mov32(kT1, c);
+                 a_.cmp(tv, kT1);
+diff --git a/runtime/src/dsp.cpp b/runtime/src/dsp.cpp
+index a95a2a7..65b1860 100644
+--- a/runtime/src/dsp.cpp
++++ b/runtime/src/dsp.cpp
+@@ -107,7 +107,7 @@ struct ModelDsp {
+         boot_mails.clear();
+         if (loaded_code && phys_ok(kInitCodeAddress, kOsInitCodeSize)) {
+             const std::uint32_t hash = starlet::dsp::microcode_hash(phys(kInitCodeAddress), kOsInitCodeSize);
+-            if (hash == kOsInitCodeHash) {
++            if (hash == kOsInitCodeHash || hash == 0xD3D8D1ADu) {
+                 out->send_mail(kOsInitGreeting, false);
+                 return;
+             }
+diff --git a/runtime/src/gx.cpp b/runtime/src/gx.cpp
+index 8c249a2..18b5005 100644
+--- a/runtime/src/gx.cpp
++++ b/runtime/src/gx.cpp
+@@ -264,6 +264,28 @@ struct Pipe final : GatherPipe {
+     }
+     std::uint32_t write_pointer() override { return wptr | wrap; }
+ 
++    // A conservative sync marker detector. False positives can only submit an
++    // unchanged FIFO batch early; they never suppress or alter a byte.
++    std::uint8_t sync_tail[4] = {};
++    bool sync_marker(const std::uint8_t* bytes, std::size_t size) {
++        constexpr std::uint8_t marker[]{0x61,0x45,0x00,0x00,0x02};
++        std::uint8_t cross[8];
++        std::memcpy(cross, sync_tail, 4);
++        std::memcpy(cross + 4, bytes, 4); // bursts are at least 32 bytes
++        std::memcpy(sync_tail, bytes + size - 4, 4);
++        for (unsigned i = 0; i < 4; ++i)
++            if (std::memcmp(cross + i, marker, sizeof marker) == 0) return true;
++        const auto* at = bytes;
++        const auto* end = bytes + size;
++        while (end - at >= 5) {
++            const auto* next = static_cast<const std::uint8_t*>(std::memchr(at, marker[0], end - at - 4));
++            if (!next) return false;
++            if (std::memcmp(next, marker, sizeof marker) == 0) return true;
++            at = next + 1;
++        }
++        return false;
++    }
++
+     void burst(const std::uint8_t* bytes, std::size_t count) override {
+         const bool linked = cp.linked();
+         for (std::size_t k = 0; k < count; ++k) {
+@@ -290,13 +312,29 @@ struct Pipe final : GatherPipe {
+             pending.resize(n + 32 * count);
+             std::memcpy(pending.data() + n, bytes, 32 * count);
+             pending_end = wptr;
+-            static const std::size_t threshold = std::getenv("GCRT_GX_EAGER") ? 32 : kFeedThreshold;
+-            if (pending.size() >= threshold) gx_flush();
++            static const std::size_t threshold = []() -> std::size_t {
++                if (std::getenv("GCRT_GX_EAGER")) return 32;
++                if (const char* e=std::getenv("COLO_GX_FEED_THRESHOLD")) {
++                    const auto n=std::strtoul(e,nullptr,10);
++                    if (n==256 || n==512 || n==1024 || n==2048 || n==4096) {
++                        log("Colosseum: FIFO test submission threshold %lu bytes",n);
++                        return n;
++                    }
++                }
++                return kFeedThreshold;
++            }();
++            static const bool sync_only = std::getenv("COLO_GX_DONE_FLUSH") != nullptr;
++            const bool sync = sync_only && sync_marker(bytes, count * 32);
++            if (sync) {
++                static unsigned sync_count = 0;
++                if (++sync_count == 1) log("Colosseum: early FIFO submission for draw-done marker\n");
++            }
++            if (sync || pending.size() >= threshold) gx_flush();
+         }
+     }
+ };
+ 
+-Pipe pipe;
++Pipe gx_pipe;
+ 
+ 
+ struct Efb final : EfbAccess {
+@@ -339,7 +377,7 @@ void gx_init(GxBackend* b, bool threaded) {
+     }
+     register_device(0x0000, 0x1000, &cp);
+     register_device(0x1000, 0x1000, &pe);
+-    set_gather_pipe(&pipe);
++    set_gather_pipe(&gx_pipe);
+     set_efb_access(&efb);
+ }
+ 
+diff --git a/runtime/src/gx_starlet.cpp b/runtime/src/gx_starlet.cpp
+index bfa4a67..e30cf93 100644
+--- a/runtime/src/gx_starlet.cpp
++++ b/runtime/src/gx_starlet.cpp
+@@ -66,9 +66,23 @@ std::uint64_t draw_gap_ns = 0;
+ struct DrawRate {
+     bool drawing = true;
+     std::uint64_t drawn_at = 0;
++    std::uint64_t next_due = 0;
+     void next_frame() {
+         const std::uint64_t now = now_ns();
+-        set(!drawing && now - drawn_at >= draw_gap_ns / 4 * 3, now);
++        static const bool adaptive = std::getenv("COLO_ADAPTIVE_DRAW") != nullptr;
++        if (!adaptive) {
++            set(!drawing && now - drawn_at >= draw_gap_ns / 4 * 3, now);
++            return;
++        }
++        // Deadline-based presentation admission rather than unconditional alternating.
++        // A native 30 Hz or slower scene keeps every copy; 60 Hz draws at 30.
++        // Allow slight scheduler jitter, never accumulate more than one missed slot.
++        if (!next_due) next_due = now + draw_gap_ns;
++        const bool draw = now + 750000ull >= next_due;
++        if (draw) {
++            do { next_due += draw_gap_ns; } while (next_due <= now);
++        }
++        set(draw, now);
+     }
+     void set(bool draw, std::uint64_t now) {
+         drawing = draw;
+diff --git a/runtime/src/memory.cpp b/runtime/src/memory.cpp
+index f679c04..478afc3 100644
+--- a/runtime/src/memory.cpp
++++ b/runtime/src/memory.cpp
+@@ -171,7 +171,7 @@ bool memory_init() {
+ std::uint8_t* aram() { return aram_; }
+ 
+ void ram_tracking_enable() {
+-    if (tracking || !ready) return;
++    if (tracking || !ready || std::getenv("COLO_QA_NO_RAM_TRACKING")) return;
+     page_size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+     mem1_pages = kRamSize / page_size;
+     regions[0] = {{0x80000000u, 0xC0000000u}, 0, mem1_pages};
+diff --git a/runtime/src/os.cpp b/runtime/src/os.cpp
+index a83863e..d6d44f1 100644
+--- a/runtime/src/os.cpp
++++ b/runtime/src/os.cpp
+@@ -310,6 +310,131 @@ void load_jump(gc_ctx* c) {
+     c->r[3] = status ? c->r[4] : 1;
+ }
+ 
++
++// Pokemon Colosseum GC6E01's own cooperative scheduler uses a context with
++// GPRs at 0, continuation PC at 0x80, LR at 0x84 and FPRs at 0x88.
++// Its two assembly switches change r1 and branch across C call chains;
++// keep those chains on separate host fibers while leaving the guest
++// dispatcher, creation, sleep, wake and termination code in charge.
++struct ColoCoroutine {
++    Fiber* fiber = nullptr;
++    Fiber* parent = nullptr;
++    std::uint32_t thread = 0;
++    std::uint32_t context = 0;
++    std::uint32_t continuation = 0;
++    bool yielded = false;
++};
++std::unordered_map<std::uint32_t, ColoCoroutine> colo_threads;
++std::unordered_map<Fiber*, std::uint32_t> colo_fibers;
++
++constexpr std::uint32_t ColoCurrent = 0x8047AC00u;
++constexpr std::uint32_t ColoFpu = 0x8047AC10u;
++constexpr std::uint32_t ColoScratchR5 = 0x8047AC14u;
++constexpr std::uint32_t ColoScratchR3 = 0x8047AC18u;
++constexpr std::uint32_t ColoActiveContext = 0x8047AC1Cu;
++constexpr std::uint32_t ColoRun = 0x8047AC20u;
++constexpr std::uint32_t ColoScheduler = 0x8047AC24u;
++bool colo_ram(std::uint32_t a, unsigned size) {
++    return a >= 0x80000000u && a <= 0x81800000u - size;
++}
++void colo_save_gprs(gc_ctx* c, std::uint32_t at) {
++    for (unsigned i=0;i<32;++i) write32(at + 4*i,c->r[i]);
++}
++void colo_save_fprs(gc_ctx* c, std::uint32_t at) {
++    for (unsigned i=0;i<32;++i) gc_st64(gc_mem,at+0x88+8*i,gc_d2u(c->f[i]));
++}
++void colo_load_regs(gc_ctx* c, std::uint32_t at, bool fpu) {
++    for (unsigned i=0;i<32;++i) c->r[i]=read32(at+4*i);
++    if(fpu) for(unsigned i=0;i<32;++i) {
++        c->f[i]=gc_u2d(gc_ld64(gc_mem,at+0x88+8*i));
++    }
++    c->lr=read32(at+0x84);
++    c->ctr=read32(at+0x80);
++}
++void colo_drop(std::unordered_map<std::uint32_t,ColoCoroutine>::iterator it) {
++    Fiber* f=it->second.fiber;
++    colo_fibers.erase(f);
++    colo_threads.erase(it);
++    release(f);
++}
++void colo_execute(gc_ctx* c) {
++    const auto thread=read32(ColoCurrent), ctx=read32(ColoRun), sched=read32(ColoScheduler);
++    if(!colo_ram(thread,0x24)||!colo_ram(ctx,0x188)||!colo_ram(sched,0x188))
++        fatal("Colosseum invalid coroutine context %08x %08x %08x",thread,ctx,sched);
++    const auto pc=read32(ctx+0x80), sp=read32(ctx+4);
++    if(!colo_ram(sp,4)||pc<0x80000000u||pc>=0x81800000u)
++        fatal("Colosseum invalid coroutine PC/SP %08x %08x",pc,sp);
++    auto it=colo_threads.find(thread);
++    if(it!=colo_threads.end() && (!it->second.yielded || it->second.continuation!=pc)) {
++        colo_drop(it);
++        it=colo_threads.end();
++    }
++    const bool fpu=read32(ColoFpu)!=0;
++    // The scheduler's 12-byte save frame belongs to the original routine.
++    const auto sched_sp=c->r[1]-12;
++    if(!colo_ram(sched_sp,16)) fatal("Colosseum invalid scheduler stack");
++    write32(sched_sp,c->r[1]); write32(sched_sp+8,c->lr); write32(sched_sp+12,c->r[3]);
++    colo_save_gprs(c,sched);
++    write32(sched+4,sched_sp);
++    write32(ColoActiveContext,ctx);
++    if(it==colo_threads.end()) {
++        Fiber* f=new_fiber();
++        f->regs=*c;
++        colo_load_regs(&f->regs,ctx,fpu);
++        f->entry=pc; f->exit_lr=f->regs.lr;
++        ColoCoroutine t; t.fiber=f; t.thread=thread; t.context=ctx;
++        it=colo_threads.emplace(thread,t).first;
++        colo_fibers.emplace(f,thread);
++        if(verbosity>0) log("Colosseum coroutine %08x starts %08x (fiber %u)\n",thread,pc,f->id);
++    } else {
++        // Scratch stacks are allowed to move between dispatches. The game
++        // supplies the relocated context and stack pointer on every dispatch.
++        auto& registers=it->second.fiber->regs;
++        for(unsigned i=0;i<32;++i) {
++            registers.ps1[i]=c->ps1[i];
++            if(!fpu) registers.f[i]=c->f[i];
++        }
++        registers.fpscr=c->fpscr;
++        colo_load_regs(&registers,ctx,fpu);
++    }
++    Fiber* next=it->second.fiber;
++    it->second.parent=current;
++    it->second.context=ctx;
++    it->second.yielded=false;
++    write32(sp,0xFFFFFFFFu);
++    switch_to(next);
++    // Lookup again: the coroutine may have created another one.
++    it=colo_threads.find(thread);
++    if(it==colo_threads.end()||!it->second.yielded) fatal("Colosseum coroutine failed to yield");
++    // The original switch restores scheduler registers and returns via
++    // GSthreadGetArg. The host call frame stayed intact throughout.
++    if(!read8(thread+8)||read8(thread+0x15)) colo_drop(it);
++}
++void colo_yield(gc_ctx* c) {
++    auto f=colo_fibers.find(current);
++    if(f==colo_fibers.end()) fatal("Colosseum yield outside a coroutine");
++    auto it=colo_threads.find(f->second);
++    if(it==colo_threads.end()||read32(ColoCurrent)!=it->first)
++        fatal("Colosseum coroutine mismatch");
++    auto& t=it->second;
++    const auto ctx=read32(ColoRun);
++    if(ctx!=t.context||!colo_ram(ctx,0x188)) fatal("Colosseum yield context mismatch");
++    write32(ColoScratchR3,c->r[3]); write32(ColoScratchR5,c->r[5]);
++    colo_save_gprs(c,ctx); write32(ctx+0x80,c->lr);
++    if(read32(ColoFpu)) colo_save_fprs(c,ctx);
++    write32(ColoActiveContext,read32(ColoScheduler));
++    t.continuation=c->lr; t.yielded=true;
++    Fiber* parent=t.parent;
++    if(parent) {
++        // The original scheduler only saves GPRs. Floating-point values
++        // (including the unsaved paired-single halves) stay on the CPU.
++        for(unsigned i=0;i<32;++i) { parent->regs.f[i]=c->f[i]; parent->regs.ps1[i]=c->ps1[i]; }
++        parent->regs.fpscr=c->fpscr;
++    }
++    if(!parent) fatal("Colosseum coroutine has no scheduler");
++    switch_to(parent);
++}
++
+ } // namespace
+ 
+ gc_ctx* current_context() { return &current->regs; }
+@@ -462,6 +587,9 @@ void hle_gclongjmp(gc_ctx* c) {
+ // not translated.
+ void hle_Nop(gc_ctx*) {}
+ 
++void hle_ColosseumThreadExecute(gc_ctx* c) { colo_execute(c); }
++void hle_ColosseumThreadYield(gc_ctx* c) { colo_yield(c); }
++
+ __attribute__((noinline)) void gc_safepoint(gc_ctx* c) {
+     gc_attn = 0;
+     c->attn = 0;
+@@ -493,12 +621,58 @@ __attribute__((noinline)) void gc_spin(gc_ctx* c) {
+ }
+ 
+ void gc_mtmsr(gc_ctx* c, uint32_t value) {
++    // GC6E01: GSgfxRenderEnd issues GXSetDrawDone then invokes OSYieldThread until
++    // the completion interrupt. Submit pending native FIFO bytes before yielding,
++    // rather than relying on the next VI callback to push a partially full batch.
++    // Exact SDK return address + outer saved LR; disabled unless explicitly tested.
++    static const bool colo_gx_yield_flush = std::getenv("COLO_GX_YIELD_FLUSH") != nullptr;
++    if (colo_gx_yield_flush && c->lr == 0x800a19a4u &&
++        colo_ram(c->r[1], 0x18) && read32(c->r[1] + 0x14) == 0x800d31e4u) {
++        gx_flush();
++        static unsigned calls = 0;
++        if (++calls == 1) log("Colosseum: early GX submission at verified draw-done yield\n");
++    }
+     std::uint32_t old = gc_msr;
+     gc_msr = value;
+     if (!(old & MSR_EE) && (value & MSR_EE)) {
+         // In host time the timer thread raises gc_attn when an event falls due.
+         if (virtual_time || gc_attn) run_due_events();
+-        deliver_pending(c);
++        const bool delivered = deliver_pending(c);
++        // GC6E01 OS idle callback back-edge, immediately after restoring interrupts.
++        // Never suppress an active callback or pending list insertion. Poll only
++        // occasionally when work remains, but explicitly wait for the next event
++        // when the verified complete list has no runnable background tasks.
++        static const bool colo_gapp_idle = std::getenv("COLO_GAPP_IDLE") != nullptr;
++        if (colo_gapp_idle && !virtual_time && !delivered && c->lr == 0x800feb9cu &&
++            c->r[13] == 0x80480820u && (gc_msr & MSR_EE) && !gc_attn && !c->attn) {
++            static unsigned polls=0, quiet=0;
++            static bool was_idle=false;
++            static const bool immediate_idle = std::getenv("COLO_GAPP_IDLE_FAST") != nullptr;
++            ++polls;
++            if ((immediate_idle && was_idle) || (polls & 63u)==1u) {
++                auto valid = [](uint32_t a) {
++                    return (a>=0x80000000u && a<=0x817fffe8u) ||
++                           (a>=0xe0000000u && a<=0xe000ffe8u);
++                };
++                bool idle = read32(0x8047ac9cu)==0 && read32(0x8047ac94u)==0;
++                uint32_t task = read32(0x8047ac98u);
++                unsigned n=0;
++                while (idle && task) {
++                    if (!valid(task) || (task & 3u) || ++n>256) { idle=false; break; }
++                    const auto state=read32(task+8);
++                    if (state<1 || state>3 || (state==2 && read8(task+0xd)==0)) { idle=false; break; }
++                    task=read32(task+4);
++                }
++                was_idle=idle;
++                if (polls==1 || (polls & 0x3ffffu)==1) log("Colosseum idle scan: polls %u quiet %u, tasks %u, eligible %u%c",polls,quiet,n,unsigned(idle),10);
++                if (idle) {
++                    ++quiet;
++                    if (quiet==1) log("Colosseum: verified no runnable background callbacks; entering event wait");
++                    // Existing idle handler preserves interrupt delivery and FIFO ordering.
++                    gc_spin(c);
++                }
++            }
++        }
+     }
+ }
+ 

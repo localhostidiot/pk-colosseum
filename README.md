@@ -1,66 +1,29 @@
 # PK Colosseum
 
-Experimental native ARM64 recompilation for the GKD Pixel 2 running ZyperOS, also tested on the Anbernic RG28XX running muOS.
+Experimental native ARM64 GameCube recompilation targeting **30 FPS** on the GKD Pixel 2. Includes an RG28XX/muOS controller-overlay build path. This public source build is separate from the earlier private optimized device builds; full-game compatibility and all performance targets are not guaranteed.
 
-**Upstream credits:** [Producdevity / Gekko Recomp](https://github.com/Producdevity/gekko-recomp) and [Starlet](https://github.com/Producdevity/starlet) provide the core recompiler and runtime. Development and handheld testing guidance comes from [SBC Handheld Development Skill](https://github.com/Producdevity/sbc-handheld-development-skill). The controller overlay work builds on [SBC Port Overlay](https://github.com/Producdevity/sbc-port-overlay).
+## Build and install
 
-**Status (2026-12-25):** playable campaign test build, not a full-game release. This repository documents the work and includes a source-only controller-overlay patch; the port itself, original game data, executable, saves, generated code and movie caches are not distributed here. No affiliation with the original game's publishers is implied.
+You need your own USA revision 0 disc image (`GC6E01`, ISO/GCM or RVZ), an ARM64 target with SDL2 and OpenGL ES 3.1, and Linux development tools (Ubuntu under WSL2 works). No commercial game files, assets, translated executable, movie cache, or private saves are supplied.
 
-## Quick start (your existing locally built port and game)
+On ARM64 Ubuntu/Debian, install Git, Python 3, CMake, Ninja, pkg-config, a C/C++ compiler, SDL2 and GLES development packages. Then, from a fresh clone:
 
-**Important:** this repository does not currently contain the complete title-specific runtime source or distribute a compiled game runtime. There is no supported from-disc-only build from this repository yet. The setup script makes a local staging package for anyone who already has a compatible, locally compiled ARM64 PK Colosseum runtime and its matching configuration. See the linked Gekko Recomp and Starlet projects for upstream development; the generic upstream code alone does not replace the title-specific bridge/patches.
+    python3 tools/setup_port.py --disc ~/games/colosseum.rvz --output ~/pk-port --device gkd-pixel2
 
-From a clone of this repository, with Python 3 installed:
+On x86-64 Ubuntu 24.04, enable the ARM64 package architecture and configure the appropriate ARM package sources. Install `gcc-aarch64-linux-gnu`, `g++-aarch64-linux-gnu`, `libsdl2-dev:arm64`, `libgles-dev:arm64`, `libegl-dev:arm64`, and the Git/CMake/Ninja/Python/pkg-config tools above. Add `--arm64-prefix /usr` to the setup command, or specify a compatible target SDK with `--toolchain /path/to/toolchain.cmake`.
 
-    python3 tools/setup_port.py --disc ~/games/colosseum.iso --runtime ~/my-local-build/pokemon-colosseum --config ~/my-local-build/colosseum.cfg --output ~/pk-port --device gkd-pixel2
+The script fetches pinned upstream **source**, applies the port's source patches, compiles the ARM64 runtime, and stages a new private folder with the supplied disc. The runtime checks the actual disc revision and main executable hash; first start translates the game locally. Allow time for initial translation and shader warming. No game or prebuilt cache is downloaded. `--check` validates inputs without building or copying.
 
-Supply your own full-size raw USA GC6E01 revision 0 ISO. If you have RVZ, convert your own copy to ISO first. The script validates the header, file size and ARM64 binary type, requires a matching local config, creates a private new SD staging tree, and refuses existing output paths. It will not download a game, runtime, movie cache or save. Add `--check` for input validation alone. For RG28XX use `--device rg28xx`; optionally include `--overlay /path/to/your/locally-built/libspo_preload.so` from the [overlay build instructions](research/rg28xx-controller-overlay/README.md). The overlay is restricted to RG28XX, not the GKD. Do not preload two overlay libraries.
+Copy the **contents** of `~/pk-port` to your SD card's games partition root. For GKD/ZyperOS the layout is `Roms/Ports/PK Colosseum.sh` beside `Roms/Ports/pk-colosseum/`. In Ports choose PK Colosseum. Do not overwrite existing saves without a backup.
 
-Copy the **contents of the new staging directory** `~/pk-port` to the games SD partition root. ZyperOS uses `Roms/Ports/PK Colosseum.sh` and `Roms/Ports/pk-colosseum/`. For muOS use `--device rg28xx`: the launcher is under `ROMS/PORTS/` and data under root `ports/pk-colosseum/`. For PaperPlane use `--device rg28xx --layout paperplane` (both under `Roms/PORTS/`). Generic targets use a `Ports/` folder: copy its contents to your configured Ports location, keeping the launcher beside its payload. Open **PK Colosseum**. Translation and shader warming occur locally, and the optional private movie cache is not bundled. This stages a locally built runtime, not an identical copy of the private optimized device build; compatibility depends on runtime and firmware. Do not publish the staged files, disc, caches, game executable or saves.
+For RG28XX/muOS, use `--device rg28xx`; this builds the MIT-licensed overlay shim and stages the launch entry under `ROMS/PORTS/` and payload under root `ports/`. Select the Retro control scheme; Menu opens the overlay, including remapping, D-pad/analog mode and Quit. See [overlay details](research/rg28xx-controller-overlay/README.md). This exact newly built public package requires handheld confirmation; prior private RG28XX controls were tested separately.
 
-## What works
+## Validation
 
-- Native ARM64 game code using Gekko recompilation and the Starlet runtime, not a conventional GameCube CPU emulator.
-- Physical handheld display, controls, title/menu, save-card creation and reload, story opening, campaign exploration, dialogue, shops and double battles.
-- D-pad mapped to analog movement by default, with L2 for the original digital D-pad. The RG28XX overlay allows individual A/B/X/Y/L/R/Z remapping, swapping default analog/digital directions, and a clean Quit Game action.
-- Full native-resolution graphics with corrected indexed texture palettes and adaptive draw admission targeting 30 FPS.
+The pinned source compiled and linked as an ARM64 executable using GCC 13.3. The actual runtime verified the local USA revision 0 RVZ's DOL identity, and the synthetic coroutine compatibility fixture passed. Real hardware validation of this exact public source build is in progress. This is a source-only release path, not a copy of an earlier private optimized binary.
 
-## RG28XX controller support
+## License and credits
 
-The port was physically playtested on **Anbernic RG28XX / muOS** by the owner, who reported mixed controls. The final controller-overlay update was installed and verified on the RG28XX microSD card; host and ARM64 functional tests passed. The owner confirmed the Menu button opens the overlay using the Retro control scheme on RG28XX. Full physical remapping/quit validation remains pending. Existing GKD control settings are unchanged. See [the RG28XX source patch, installation guidance and test evidence](research/rg28xx-controller-overlay/README.md). These tests are not RG28XX frame-rate benchmarks.
+Port-authored source and modifications are licensed under GPL-3.0-or-later; linked upstream runtime source retains its original GPL-3.0 terms. The independent controller overlay retains its MIT license. See [LICENSE](LICENSE) and [CREDITS](CREDITS.md).
 
-## Measured performance
-
-Measurements on a GKD Pixel 2; game-clock speed and actual drawn frames are different metrics. These are representative measured windows, not guaranteed minimums across the full game.
-
-| Scenario | Drawn FPS | Game speed / notes |
-| --- | ---: | --- |
-| Pyrite Town, extended walking | 29.96 average, 29.2 low | Near full speed |
-| Phenac City, mixed walking route | 28.94 average, 24.0 low | 99.57–100.23% in warmed windows |
-| Double battle, wide command camera | ~20 | ~99.9% |
-| Double battle, attack/action views | ~24–29 | Near full speed |
-| Opening story movie, updated local cache | ~27–29 fresh source frames/s | Full movie completed; occasional audio dips |
-| Startup logo movies, updated local cache | ~30 fresh source frames/s | No source-frame skips in the tested run |
-
-Town exploration can still have short movement jumps even at essentially full game-clock speed. Wide-angle double battles remain below the 24 FPS goal. Audio and scene-transition behavior need further playtesting. No claim of complete-game compatibility.
-
-## Engineering notes
-
-- A native coroutine bridge preserves the game's original custom thread dispatcher and separate call stacks.
-- Optimizations include eager GX submission, bounded idle waits, adaptive frame admission, exact bulk matrix submission and shader sharing, palette correctness, and audio queue recovery.
-- A local-only lossless cache of original decoded movie-frame data improves the opening playback while retaining original game audio and timing. The cache must be built from the user's own game data and is not published.
-- Changes were compared with actual handheld measurements; candidates without a reliable gain were not promoted.
-
-## Credits and references
-
-- [Gekko recompilation](https://github.com/Producdevity/gekko-recomp) — PowerPC-to-native recompilation.
-- [Starlet](https://github.com/Producdevity/starlet) — runtime, graphics and DSP/audio implementation.
-- [SBC Port Overlay](https://github.com/Producdevity/sbc-port-overlay) — original MIT-licensed overlay; [RG28XX controller changes](research/rg28xx-controller-overlay/README.md) retain its license.
-- [muOS](https://muos.dev/) — RG28XX handheld operating system.
-- [SBC handheld development skill](https://github.com/Producdevity/sbc-handheld-development-skill) — handheld development and testing workflow.
-- [dougchansan/pkmn-colosseum](https://github.com/dougchansan/pkmn-colosseum) — revision-matched reverse-engineering reference.
-- [ZyperOS](https://github.com/tarikbc/ZyperOS) — handheld operating system.
-- [Tales of Symphonia recomp](https://github.com/localhostidiot/tales-of-symphonia-recomp) and [Custom Robo](https://github.com/localhostidiot/custo-robot) — related porting and performance research.
-
-Game rights remain with their respective owners. This is a documentation and source-patch project, not a downloadable game or installation package.
-
+Core recompiler/runtime: [Producdevity/Gekko Recomp](https://github.com/Producdevity/gekko-recomp) and [Starlet](https://github.com/Producdevity/starlet). Handheld guidance: [SBC Handheld Development Skill](https://github.com/Producdevity/sbc-handheld-development-skill). Overlay: [SBC Port Overlay](https://github.com/Producdevity/sbc-port-overlay). The original game belongs to its respective rights holders; this project is unofficial.
