@@ -20,7 +20,7 @@ For RG28XX/muOS, use `--device rg28xx`; this builds the MIT-licensed overlay shi
 
 ## Validation
 
-The pinned source compiled and linked as an ARM64 executable using GCC 13.3. The actual runtime verified the local USA revision 0 RVZ's DOL identity, and the synthetic coroutine compatibility fixture passed. Real hardware validation of this exact public source build is in progress. This is a source-only release path, not a copy of an earlier private optimized binary.
+The pinned source compiled and linked as an ARM64 executable using GCC 13.3. The actual runtime verified the local USA revision 0 RVZ's DOL identity, and the synthetic coroutine compatibility fixture passed. Real hardware validation of this exact public source build is in progress. This is a source-only release path, not a copy of an earlier private optimized binary. See [verification details](VERIFICATION.md).
 
 ## License and credits
 
