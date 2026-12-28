@@ -20,7 +20,7 @@ For RG28XX/muOS, use `--device rg28xx`; this builds the MIT-licensed overlay shi
 
 ## Validation
 
-The pinned source compiled and linked as an ARM64 executable using GCC 13.3. The actual runtime verified the local USA revision 0 RVZ's DOL identity, and the synthetic coroutine compatibility fixture passed. Real hardware validation of this exact public source build is in progress. This is a source-only release path, not a copy of an earlier private optimized binary. See [verification details](VERIFICATION.md).
+The pinned source compiled and linked as an ARM64 executable using GCC 13.3. The actual runtime verified the local USA revision 0 RVZ's DOL identity, and the synthetic coroutine compatibility fixture passed. The exact public build also cold-booted into real Pokémon Center gameplay on physical GKD Pixel 2 hardware using a native offscreen QA display path, reaching 30 drawn FPS at full game speed in that scene. On-panel launch, town/battle performance, and this exact RG28XX package remain unverified. This is a source-only release path, not a copy of an earlier private optimized binary. See [verification details](VERIFICATION.md).
 
 ## License and credits
 
