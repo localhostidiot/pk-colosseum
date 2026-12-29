@@ -24,3 +24,14 @@ add_executable(colosseum-coroutine-fixture EXCLUDE_FROM_ALL tests/coroutine_fixt
 target_link_libraries(colosseum-coroutine-fixture PRIVATE gcrt)
 target_link_options(colosseum-coroutine-fixture PRIVATE -static-libstdc++)
 
+
+# Game-free timing and virtual controller regressions.
+foreach(fixture IN ITEMS gx_pending_finish_run gx_fifo_run gx_lifetime_run si_motor)
+    add_executable(${fixture} EXCLUDE_FROM_ALL tests/${fixture}.cpp)
+    target_link_libraries(${fixture} PRIVATE gcrt)
+    target_link_options(${fixture} PRIVATE -static-libstdc++)
+endforeach()
+add_executable(colosseum-rumble-fixture EXCLUDE_FROM_ALL tests/rumble.cpp)
+target_include_directories(colosseum-rumble-fixture SYSTEM PRIVATE "${STARLET_SDL2_INCLUDE_DIR}")
+target_link_libraries(colosseum-rumble-fixture PRIVATE starlet_host ${CMAKE_DL_LIBS})
+target_link_options(colosseum-rumble-fixture PRIVATE -static-libstdc++)

@@ -1,6 +1,6 @@
 # PK Colosseum
 
-Experimental native ARM64 GameCube recompilation targeting **30 FPS** on the GKD Pixel 2. Includes an RG28XX/muOS controller-overlay build path. This public source build is separate from the earlier private optimized device builds; full-game compatibility and all performance targets are not guaranteed.
+Experimental native ARM64 GameCube recompilation targeting **30 FPS** on the GKD Pixel 2. Includes an RG28XX/muOS controller-overlay build path. This is an independent, unofficial fan port; it is not affiliated with, endorsed by, or sponsored by Nintendo, The Pokémon Company, Game Freak, or Genius Sonority. All original game names, trademarks and game content belong to their respective rights holders. Full-game compatibility and all performance targets are not guaranteed.
 
 ## Build and install
 
@@ -12,7 +12,7 @@ On ARM64 Ubuntu/Debian, install Git, Python 3, CMake, Ninja, pkg-config, a C/C++
 
 On x86-64 Ubuntu 24.04, enable the ARM64 package architecture and configure the appropriate ARM package sources. Install `gcc-aarch64-linux-gnu`, `g++-aarch64-linux-gnu`, `libsdl2-dev:arm64`, `libgles-dev:arm64`, `libegl-dev:arm64`, and the Git/CMake/Ninja/Python/pkg-config tools above. Add `--arm64-prefix /usr` to the setup command, or specify a compatible target SDK with `--toolchain /path/to/toolchain.cmake`.
 
-The script fetches pinned upstream **source**, applies the port's source patches, compiles the ARM64 runtime, and stages a new private folder with the supplied disc. The runtime checks the actual disc revision and main executable hash; first start translates the game locally. Allow time for initial translation and shader warming. No game or prebuilt cache is downloaded. `--check` validates inputs without building or copying.
+The script fetches pinned upstream **source**, applies the port's source patches, compiles the ARM64 runtime, and stages a new private folder with the supplied disc. The runtime checks the actual disc revision and main executable hash; first start translates the game locally. The default launch enables guarded exact shader-source sharing and resident-geometry reuse alongside original controller-motor commands and a graphics timing correction. Rendering remains full quality; set `PK_RENDER_OPTIMIZATIONS=0` in the launcher environment to use the original shader/geometry reuse behavior for troubleshooting. Allow time for initial translation and shader warming. No game or prebuilt cache is downloaded. `--check` validates inputs without building or copying.
 
 Copy the **contents** of `~/pk-port` to your SD card's games partition root. For GKD/ZyperOS the layout is `Roms/Ports/PK Colosseum.sh` beside `Roms/Ports/pk-colosseum/`. In Ports choose PK Colosseum. Do not overwrite existing saves without a backup.
 
@@ -20,7 +20,7 @@ For RG28XX/muOS, use `--device rg28xx`; this builds the MIT-licensed overlay shi
 
 ## Validation
 
-The pinned source compiled and linked as an ARM64 executable using GCC 13.3. The actual runtime verified the local USA revision 0 RVZ's DOL identity, and the synthetic coroutine compatibility fixture passed. The exact public build also cold-booted into real Pokémon Center gameplay on physical GKD Pixel 2 hardware using a native offscreen QA display path, reaching 30 drawn FPS at full game speed in that scene. On-panel launch, town/battle performance, and this exact RG28XX package remain unverified. This is a source-only release path, not a copy of an earlier private optimized binary. See [verification details](VERIFICATION.md).
+The original public build compiled from pinned ARM64 source and was tested in actual Pokémon Center gameplay on a physical GKD Pixel 2, reaching 30 drawn FPS at full game speed. The December 29 update brings proven host-only graphics and controller improvements into the same source path, not the private binary. The exact updated package still needs a physical handheld retest; no all-area speed claim is made. See [verification details](VERIFICATION.md) for the distinct source-build and hardware evidence.
 
 ## License and credits
 

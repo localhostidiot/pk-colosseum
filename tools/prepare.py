@@ -74,6 +74,7 @@ def main():
     run("git", "submodule", "update", "--init", "--recursive", cwd=CHECKOUTS["starlet"])
     for name in ("gekko", "starlet"):
         apply(CHECKOUTS[name], ROOT / "patches" / f"{name}-port.patch")
+        apply(CHECKOUTS[name], ROOT / "patches" / f"{name}-gameplay.patch")
         extra = ROOT / "patches/extra" / name
         if extra.is_dir():
             shutil.copytree(extra, CHECKOUTS[name], dirs_exist_ok=True)

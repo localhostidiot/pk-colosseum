@@ -1,0 +1,209 @@
+diff --git a/frontend/src/frontend.cpp b/frontend/src/frontend.cpp
+--- a/frontend/src/frontend.cpp
++++ b/frontend/src/frontend.cpp
+@@ -454,7 +454,7 @@
+         m.c_stick = m.main_stick;
+         return m;
+     }
+-    std::unique_ptr<starlet::host::Controllers> controllers;
++    std::shared_ptr<starlet::host::Controllers> controllers;
+     // SDL's controller state changes only when events are pumped, once per field, so it is not sampled at every SI poll.
+     PadState sampled;
+     bool have_sample = false;
+@@ -488,7 +488,16 @@
+     }
+     // After SDL_Init, on the thread that pumps SDL's events.
+     void open_controllers() {
+-        if (!controllers) controllers = std::make_unique<starlet::host::Controllers>(1, [](const char* line) { log("%s\n", line); });
++        if (!controllers) {
++            controllers = std::make_shared<starlet::host::Controllers>(1, [](const char* line) { log("%s\n", line); });
++            // A weak SI callback avoids stale ownership on disconnect or normal teardown.
++            std::weak_ptr<starlet::host::Controllers> weak=controllers;
++            si_set_motor_sink([weak](int port,bool on) {
++                if (port!=0) return;
++                if (auto c=weak.lock()) c->rumble(0,on);
++            });
++            starlet::host::on_quit([keep=controllers]{keep->stop_rumble();});
++        }
+         controllers->update();
+     }
+     PadState sample() {
+@@ -779,6 +788,7 @@
+     limits.direct.stamp_resident_copies = true;
+     // Token handlers test single pixels (Sunshine: Mario's visibility marker, the sun's depth).
+     limits.direct.snapshot_scale = 1;
++    limits.direct.share_exact_programs = std::getenv("COLO_SHADER_ALIAS") != nullptr;
+     limits.direct.program_cache = cache;
+     limits.direct.program_lists = {cache + "/programs.list"};
+     if (const std::string shipped = shipped_program_list(); !shipped.empty()) limits.direct.program_lists.push_back(shipped);
+diff --git a/runtime/include/gcrt/devices.hpp b/runtime/include/gcrt/devices.hpp
+--- a/runtime/include/gcrt/devices.hpp
++++ b/runtime/include/gcrt/devices.hpp
+@@ -22,6 +22,9 @@
+ };
+ using PadSource = std::function<PadState(int port)>;
+ void si_init(PadSource);
++// Direct GC controller output, committed by SI status WR. Optional host callback.
++using PadMotorSink = std::function<void(int port, bool on)>;
++void si_set_motor_sink(PadMotorSink);
+ 
+ // A Wii Remote without an extension.
+ namespace remote = starlet::ios::remote;
+diff --git a/runtime/src/si.cpp b/runtime/src/si.cpp
+--- a/runtime/src/si.cpp
++++ b/runtime/src/si.cpp
+@@ -14,6 +14,7 @@
+     std::uint32_t poll = 0, comcsr = 0, status = 0, exilk = 0;
+     std::uint8_t buffer[128] = {};
+     PadSource source;
++    PadMotorSink motor;
+     EventId poller = 0;
+ 
+     const char* name() const override { return "SI"; }
+@@ -66,6 +67,13 @@
+         case 0x38:
+             // Error bits are cleared by writing ones.
+             status &= ~(v & 0x0F0F0F0Fu);
++            // WR commits PADControl(Motor|AllMotors)'s 0x40/mode/motor output.
++            // Do not change pad polling, direct buffer reply or interrupt semantics.
++            if (motor && (v & 0x80000000u)) {
++                for (unsigned chan = 0; chan < 4; ++chan)
++                    if (((outbuf[chan] >> 16) & 0xff) == 0x40)
++                        motor(static_cast<int>(chan), (outbuf[chan] & 0xffu) == 1);
++            }
+             break;
+         case 0x3C: exilk = v; break;
+         default: break;
+@@ -155,6 +163,8 @@
+ 
+ } // namespace
+ 
++void si_set_motor_sink(PadMotorSink sink) { si.motor = std::move(sink); }
++
+ void si_init(PadSource source) {
+     si.source = std::move(source);
+     register_device(0x6400, 0x100, &si);
+diff --git a/runtime/src/gx.cpp b/runtime/src/gx.cpp
+--- a/runtime/src/gx.cpp
++++ b/runtime/src/gx.cpp
+@@ -15,6 +15,7 @@
+ #include <functional>
+ #include <mutex>
+ #include <thread>
++#include <utility>
+ #include <vector>
+ 
+ namespace gcrt {
+@@ -60,12 +61,32 @@
+ std::uint32_t pending_end = 0;
+ 
+ // The GX thread.
++// GXDrawDone's wait ends at any finish interrupt. A console's GP raises the one before long before the game asks for the
++// next; the GX thread may not, so a finish waits while a later draw done is queued.
++std::uint64_t draw_dones = 0;     // handed over (guest thread)
++unsigned held_finishes = 0;       // guest thread
++unsigned finishes_read = 0;       // GX thread, in the current item
++void finish_read(unsigned count, std::uint64_t draw_done);
++void on_guest(std::function<void()> change);
++
++bool has_draw_done(const std::uint8_t* bytes, std::size_t size) {
++    constexpr std::uint8_t command[] = {0x61, 0x45, 0x00, 0x00, 0x02};
++    const std::uint8_t* const end = bytes + size;
++    for (const std::uint8_t* at = bytes + 1; end - at >= 4; ++at) {
++        at = static_cast<const std::uint8_t*>(std::memchr(at, command[1], end - at - 3));
++        if (!at) return false;
++        if (!std::memcmp(at - 1, command, sizeof command)) return true;
++    }
++    return false;
++}
++
+ struct Worker {
+     struct Item {
+         std::vector<std::uint8_t> bytes;
+         std::function<void()> task;
+         std::uint32_t fifo_end = 0;
+         unsigned epoch = 0;
++        std::uint64_t draw_dones = 0;
+     };
+     std::mutex mutex;
+     std::condition_variable work, progress;
+@@ -79,6 +100,7 @@
+         thread = std::thread([this] {
+             id = std::this_thread::get_id();
+             backend->attach();
++            std::uint64_t draw_dones_read = 0;
+             for (;;) {
+                 Item item;
+                 {
+@@ -92,6 +114,10 @@
+                 else backend->feed(item.bytes.data(), item.bytes.size());
+                 if (item.fifo_end && item.epoch == gp_epoch.load(std::memory_order_relaxed))
+                     gp_read.store(item.fifo_end, std::memory_order_release);
++                if (finishes_read || item.draw_dones != draw_dones_read) {
++                    draw_dones_read = item.draw_dones;
++                    on_guest([count = std::exchange(finishes_read, 0), draw_dones_read] { finish_read(count, draw_dones_read); });
++                }
+                 {
+                     std::lock_guard<std::mutex> lock(mutex);
+                     queued -= item.bytes.size();
+@@ -324,12 +350,14 @@
+                 return kFeedThreshold;
+             }();
+             static const bool sync_only = std::getenv("COLO_GX_DONE_FLUSH") != nullptr;
+-            const bool sync = sync_only && sync_marker(bytes, count * 32);
++            const bool draw_done = sync_marker(bytes,count*32);
++            const bool sync = sync_only && draw_done;
++            if (draw_done) ++draw_dones;
+             if (sync) {
+                 static unsigned sync_count = 0;
+                 if (++sync_count == 1) log("Colosseum: early FIFO submission for draw-done marker\n");
+             }
+-            if (sync || pending.size() >= threshold) gx_flush();
++            if (draw_done || sync || pending.size() >= threshold) gx_flush();
+         }
+     }
+ };
+@@ -410,6 +438,7 @@
+         item.bytes.swap(pending);
+         item.fifo_end = pending_end;
+         item.epoch = gp_epoch.load(std::memory_order_relaxed);
++        item.draw_dones = draw_dones;
+         pending.reserve(kFeedThreshold + GC_GATHER_BATCH);
+         worker->post(std::move(item), cp.queue_limit());
+     } else if (backend) {
+@@ -444,6 +473,7 @@
+     gx_flush();
+     Worker::Item item;
+     item.task = std::move(task);
++    item.draw_dones = draw_dones;
+     worker->post(std::move(item), cp.queue_limit());
+ }
+ 
+@@ -523,15 +553,22 @@
+     ordered.push_back({snapshot, now_ns() + kSnapshotWait, std::move(event)});
+     pump();
+ }
+-} // namespace
+-
+-void gx_draw_done() {
+-    on_guest([] {
++void finish_read(unsigned count, std::uint64_t draw_done) {
++    // Exact 06584e4 fix after the upstream sequence mechanism.
++    if (worker && gc_gp.fill >= 32) gc_gather_burst();
++    held_finishes += count;
++    if (draw_done != draw_dones) return;
++    for (; held_finishes; --held_finishes)
+         deliver(-1, [] {
+             pe.regs[5] |= PE_FINISH;
+             interrupts_changed();
+         });
+-    });
++}
++} // namespace
++
++void gx_draw_done() {
++    if (worker && worker->on_worker()) ++finishes_read;
++    else finish_read(1, draw_dones);
+ }
+ 
+ // A token whose handler reads the EFB gets a snapshot, and its interrupt runs once the GPU has reached the token, as on

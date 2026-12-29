@@ -1,0 +1,792 @@
+diff --git a/include/starlet/gx/gles/direct.hpp b/include/starlet/gx/gles/direct.hpp
+--- a/include/starlet/gx/gles/direct.hpp
++++ b/include/starlet/gx/gles/direct.hpp
+@@ -22,6 +22,8 @@
+     std::size_t texture_bytes = 32 * 1024 * 1024, texture_bytes_in_use = 96 * 1024 * 1024;
+     std::size_t textures = 1024;
+     std::size_t programs = 256;
++    // Opt-in exact linked-program source sharing, local to this renderer context.
++    bool share_exact_programs = false;
+     // Pending segment payload before an implicit submission.
+     std::size_t segment_bytes = 16 * 1024 * 1024;
+     // Converted indexed geometry reused while its FIFO bytes and consumed array
+@@ -165,6 +167,9 @@
+     std::size_t texture_bytes = 0, textures = 0, programs = 0;
+     // Time the GL thread spent compiling, linking or loading programs.
+     std::uint64_t program_link_us = 0;
++    // Optional QA counters; repeated source keys distinguish driver reloads from first links.
++    std::uint64_t program_evictions = 0, program_unique_links = 0, program_reload_links = 0, program_key_overflow = 0;
++    std::uint64_t program_alias_hits = 0, program_alias_switches = 0, program_alias_live = 0;
+     // Draws skipped while the program builder compiled their program.
+     std::uint64_t unready_draws = 0;
+     // Programs whose draws were skipped, once ready, by how long they waited since the
+diff --git a/src/gx/gles/direct.cpp b/src/gx/gles/direct.cpp
+--- a/src/gx/gles/direct.cpp
++++ b/src/gx/gles/direct.cpp
+@@ -202,11 +202,19 @@
+ }
+ 
+ struct GlesDirect::Impl {
++    struct Program;
++    struct SharedProgram {
++        std::shared_ptr<const DirectProgram> source;
++        GLuint name = 0;
++        std::uint64_t key = 0;
++        Program* owner = nullptr;
++    };
+     struct Program {
+         std::vector<std::uint32_t> words;
+         std::uint64_t hash = 0;
+         std::shared_ptr<const DirectProgram> plan;
+         GLuint name = 0;
++        std::shared_ptr<SharedProgram> shared;
+         std::array<Cached<TevSignedColor>, 4> registers{};
+         std::array<Cached<TevColor>, 4> konst{};
+         std::array<Cached<std::array<float, 2>>, 16> scales{}, image_sizes{};
+@@ -310,6 +318,80 @@
+     std::vector<std::uint8_t> geometry_vertices;
+     std::vector<std::uint32_t> geometry_indices;
+     std::unordered_multimap<std::uint64_t, std::list<Geometry>::iterator> geometry_index;
++    // Exact relocation index. Only stable indexed geometry above the selected cost threshold.
++    std::unordered_multimap<std::uint64_t, std::list<Geometry>::iterator> relocation_index;
++    static unsigned relocation_threshold() {
++        static const unsigned v=[] {
++            const char* e=std::getenv("COLO_GEOMETRY_RELOCATE");
++            if(!e||!*e)return 0u;
++            char* end=nullptr; const auto n=std::strtoul(e,&end,10);
++            return end&&!*end&&n>=64&&n<=4096?unsigned(n):0u;
++        }();
++        return v;
++    }
++    static bool relocation_base_word(std::size_t i) {
++        return i>=7 && i<31 && ((i-7)&1)==0;
++    }
++    static std::uint64_t relocation_hash(std::uint64_t full_hash, std::uint64_t key_hash, const std::vector<std::uint32_t>& k) {
++        std::uint64_t h=14695981039346656037ull;
++        for(std::size_t i=0;i<k.size();++i){h^=relocation_base_word(i)?0u:k[i];h*=1099511628211ull;}
++        constexpr std::uint64_t mix=0x9e3779b97f4a7c15ull;
++        return full_hash ^ (key_hash*mix) ^ (h*mix);
++    }
++    bool relocation_eligible(const Draw& d,const StreamFormat& f) const {
++        const auto n=relocation_threshold();
++        return n && !f.matrices && !f.registers && geometry_key.size()==31 && d.total_vertices()>n;
++    }
++    Geometry* find_relocated_geometry(const State& state,const Draw& draw,MemoryReader& memory,const StreamFormat& format,std::uint64_t hash) {
++        if(!relocation_eligible(draw,format))return nullptr;
++        const auto rh=relocation_hash(hash,geometry_key_hash,geometry_key);
++        const auto range=relocation_index.equal_range(rh);
++        for(auto it=range.first;it!=range.second;++it) {
++            auto entry=it->second; auto& g=*entry;
++            if(g.format!=format || g.format.stride!=format.stride || g.key.size()!=geometry_key.size() || g.key==geometry_key ||
++               g.fifo.size()!=draw.vertices.size || g.spans.empty())continue;
++            bool match=true;
++            for(std::size_t i=0;i<g.key.size();++i)if(!relocation_base_word(i)&&g.key[i]!=geometry_key[i]){match=false;break;}
++            if(!match||std::memcmp(g.fifo.data(),draw.vertices.data,draw.vertices.size))continue;
++            if(g.spans.size()>12)continue;
++            std::array<std::uint32_t,12> bases{};
++            std::array<std::uint64_t,12> generations{};
++            bool volatile_data=false;
++            for(std::size_t i=0;i<g.spans.size();++i) {
++                const auto& sp=g.spans[i];
++                const auto base=state.cp(static_cast<std::uint8_t>(0xa0+sp.array));
++                const auto view=memory.array_view(base);
++                if(!view.bytes.data || !same_encoding(view,sp.native_unit,sp.host_order) ||
++                   sp.first>=sp.end || sp.end>view.bytes.size || sp.bytes.size()!=sp.end-sp.first){match=false;break;}
++                const auto before=memory.range_generation(view,base+sp.first,sp.end-sp.first);
++                if(std::memcmp(view.bytes.data+sp.first,sp.bytes.data(),sp.bytes.size())){match=false;break;}
++                const auto after=memory.range_generation(view,base+sp.first,sp.end-sp.first);
++                if(before!=after){match=false;break;}
++                bases[i]=base; generations[i]=before;
++                volatile_data|=!generations[i] || volatile_bases.count(base)!=0;
++            }
++            if(!match)continue;
++            // No GPU writes: exact input identity proves immutable decoded mesh equivalence.
++            // Rebind only its CPU-side identity and snapshot metadata, keeping arena ownership intact.
++            auto old=geometry_index.equal_range(g.hash);
++            auto pos=old.first;while(pos!=old.second&&pos->second!=entry)++pos;
++            if(pos==old.second)throw std::runtime_error("relocation index inconsistency");
++            auto node=geometry_index.extract(pos);
++            unname_geometry(g);
++            g.hash=hash;g.hash2=draw_hash2;g.key=geometry_key;g.key_hash=geometry_key_hash;g.key_hash2=geometry_key_hash2;
++            g.phase=static_cast<std::uint8_t>(hash&full_check_mask);
++            for(std::size_t i=0;i<g.spans.size();++i){g.spans[i].base=bases[i];g.spans[i].generation=generations[i];}
++            g.volatile_data=volatile_data;g.validated_epoch=0;g.segment=segment;
++            g.inserted=frame;g.kept=false;
++            node.key()=hash;geometry_index.insert(std::move(node));
++            geometries.splice(geometries.begin(),geometries,entry);
++            if(source.generation)name_geometry(entry);
++            source_inserted();
++            ++stats.geometry_hits;
++            return &g;
++        }
++        return nullptr;
++    }
+     // A list drawn from several vertex arrays has an entry per array base, told apart by key.
+     struct SourceKey {
+         const void* pointer; std::uint64_t key; std::size_t size;
+@@ -541,6 +623,13 @@
+     std::unique_ptr<GlesProgramBuilder> builder;
+     std::unique_ptr<ProgramList> program_list; // GL thread.
+     std::atomic<std::uint64_t> link_us{0}, unready_draws{0};
++    // GL thread only: diagnostic history of exact shader cache keys, bounded.
++    std::unordered_set<std::uint64_t> linked_source_keys;
++    std::atomic<std::uint64_t> unique_links{0}, reload_links{0}, key_overflow{0};
++    // All registry and owner operations are on this renderer's GL thread.
++    std::unordered_multimap<std::uint64_t, std::weak_ptr<SharedProgram>> linked_aliases;
++    std::atomic<std::uint64_t> alias_hits{0}, alias_switches{0}, alias_live{0};
++
+     std::array<std::atomic<std::uint64_t>, 5> program_waits{};
+     std::atomic<std::uint64_t> program_wait_max_ms{0}, fallback_links{0}, fallback_link_max_ms{0};
+     std::chrono::steady_clock::time_point last_fallback{}; // GL thread: when its last link of an unready program ended.
+@@ -961,7 +1050,7 @@
+             run_gl([this] {
+                 for (auto& op : pending) op();
+                 for (auto& op : retiring) op();
+-                for (const auto& p : programs) if (p->name) glDeleteProgram(p->name);
++                for (const auto& p : programs) release_program(*p);
+                 for (const auto& t : textures) if (t->name) glDeleteTextures(1, &t->name);
+                 for (const auto& s : samplers) glDeleteSamplers(1, &s.second);
+                 for (const auto& c : copies) { glDeleteFramebuffers(1, &c.second.framebuffer); glDeleteTextures(1, &c.second.texture); }
+@@ -1205,10 +1294,85 @@
+         if (program_list && !words.empty()) program_list->record(words);
+         return gx::link_program(vertex, fragment, *internal_cache);
+     }
++    // Source equality is necessary but not sufficient: guard differing dynamic
++    // uniform update coverage, and retain each recording plan independently.
++    static bool alias_compatible(const DirectProgram& a, const DirectProgram& b) {
++        return a.fast && b.fast && a.vertex == b.vertex && a.fragment == b.fragment &&
++            a.rgba6 == b.rgba6 && a.needs_fetch == b.needs_fetch && a.early_depth == b.early_depth &&
++            a.constant_alpha == b.constant_alpha && a.batched == b.batched &&
++            a.batched_options == b.batched_options && a.vertex_materials == b.vertex_materials &&
++            a.instanced == b.instanced && a.affine == b.affine && a.maps == b.maps &&
++            a.mip_maps == b.mip_maps && a.biased_maps == b.biased_maps && a.fog == b.fog &&
++            a.transform.latched_normal == b.transform.latched_normal && a.z_texture.op == b.z_texture.op &&
++            a.indirect.lookup_mask == b.indirect.lookup_mask &&
++            indirect_coordinates(a.indirect) == indirect_coordinates(b.indirect);
++    }
++    // GL thread, after queued draws using this recording plan have retired.
++    void release_program(Program& p) {
++        if (!p.name) return;
++        if (!p.shared) glDeleteProgram(p.name);
++        else {
++            auto* shared = p.shared.get();
++            if (shared->owner == &p) shared->owner = nullptr;
++            if (p.shared.use_count() == 1) {
++                auto range = linked_aliases.equal_range(shared->key);
++                for (auto i = range.first; i != range.second; ++i)
++                    if (i->second.lock().get() == shared) { linked_aliases.erase(i); break; }
++                glDeleteProgram(p.name);
++                --alias_live;
++            }
++            p.shared.reset();
++        }
++        p.name = 0;
++    }
++    static void invalidate_alias_uniforms(Program& p) {
++        auto clear = [](auto& array) { for (auto& c : array) c.set = false; };
++        clear(p.registers); clear(p.konst); clear(p.scales); clear(p.image_sizes);
++        clear(p.indirect_scales); clear(p.indirect_rows); clear(p.sampler_lod); clear(p.bias);
++        p.alpha.set = p.pixel.set = p.constant_alpha.set = p.fog.set = p.fog_color.set =
++            p.fog_center.set = p.fog_table.set = p.z_bias.set = false;
++        p.uniform_chain_valid = false;
++    }
+     // GL thread.
+     void link_program(Program& p) {
+         const auto start = std::chrono::steady_clock::now();
+-        p.name = gx::link_program(p.plan->vertex, p.plan->fragment, *program_cache);
++        static const bool diagnostics = std::getenv("COLO_PROGRAM_STATS") != nullptr;
++        const bool share = limits.share_exact_programs && p.plan->fast;
++        const auto key = (diagnostics || share) ? program_cache->key(p.plan->vertex, p.plan->fragment) : 0;
++        if (share) {
++            auto range = linked_aliases.equal_range(key);
++            for (auto i = range.first; i != range.second; ++i) {
++                auto shared = i->second.lock();
++                if (shared && alias_compatible(*shared->source, *p.plan)) {
++                    p.shared = std::move(shared);
++                    p.name = p.shared->name;
++                    ++alias_hits;
++                    break;
++                }
++            }
++        }
++        const bool linked = !p.name;
++        if (linked) {
++            p.name = gx::link_program(p.plan->vertex, p.plan->fragment, *program_cache);
++            if (share && linked_aliases.size() < 1024) {
++                // Allocation failure simply keeps the original, independently owned program.
++                try {
++                    auto shared = std::make_shared<SharedProgram>();
++                    shared->source = p.plan; shared->name = p.name; shared->key = key;
++                    linked_aliases.emplace(key, shared);
++                    p.shared = std::move(shared);
++                    ++alias_live;
++                } catch (const std::bad_alloc&) {}
++            }
++        }
++        if (diagnostics && linked) {
++            // Same driver+source key used by persistent exact shader binary cache.
++            // Counters never choose a program or affect rendering. Cap history at 8192.
++            if (linked_source_keys.count(key)) ++reload_links;
++            else if (linked_source_keys.size() < 8192) { linked_source_keys.insert(key); ++unique_links; }
++            else ++key_overflow;
++        }
++
+         if (program_list) program_list->record(p.words);
+         link_us += std::uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+         const auto block = glGetUniformBlockIndex(p.name, "GXTransform");
+@@ -1311,8 +1475,9 @@
+             forget_program(oldest->get());
+             // Queued segments may still draw with it; the GL thread deletes it after them.
+             std::shared_ptr<Program> retired(oldest->release());
+-            retiring.push_back([retired] { if (retired->name) glDeleteProgram(retired->name); });
++            retiring.push_back([this, retired] { release_program(*retired); });
+             programs.erase(oldest);
++            ++stats.program_evictions;
+             last_program.valid = false;
+         }
+     }
+@@ -2345,6 +2510,11 @@
+     }
+     // Pending records may still name the entry, so its buffers retire after the segment.
+     void erase_geometry(std::list<Geometry>::iterator entry) {
++        if(relocation_threshold() && entry->key.size()==31) {
++            const auto rh=relocation_hash(entry->hash,entry->key_hash,entry->key);
++            auto range=relocation_index.equal_range(rh);
++            for(auto it=range.first;it!=range.second;++it)if(it->second==entry){relocation_index.erase(it);break;}
++        }
+         const auto range = geometry_index.equal_range(entry->hash);
+         for (auto it = range.first; it != range.second; ++it) if (it->second == entry) { geometry_index.erase(it); break; }
+         unname_geometry(*entry);
+@@ -2579,6 +2749,8 @@
+         g.segment = segment;
+         geometries.push_front(std::move(g));
+         geometry_index.emplace(hash, geometries.begin());
++        if(relocation_eligible(draw,format)&&!geometries.front().spans.empty())
++            relocation_index.emplace(relocation_hash(hash,geometry_key_hash,geometry_key),geometries.begin());
+         stats.geometry_bytes += geometries.front().bytes;
+         ++stats.geometry_misses;
+         loose.push_back(&geometries.front()); loose_bytes += geometries.front().payload;
+@@ -3030,6 +3202,7 @@
+             cached = find_geometry_by_pointer(draw, memory);
+             cache = cached || (!unreused_source() && !unstable(hash = geometry_hash(draw)));
+             if (cache && !cached) cached = find_geometry(draw, memory, hash);
++            if (cache && !cached) cached = find_relocated_geometry(state,draw,memory,format,hash);
+             if (cache && !cached && !sourceless_repeat(hash)) cache = false;
+             if (cached) source_hit(*cached);
+             if (cached && cached->boxed && outside_clip(state, state.matrix_index(0), cached->box)) { ++stats.culled_draws; warm(p); return; }
+@@ -3533,6 +3706,16 @@
+                 r.program->uniform_chain_valid = false; raster_current = false;
+                 texture_current &= ~r.program->plan->maps;
+                 return;
++            }
++            if (r.program->shared && r.program->shared->owner != r.program) {
++                if (r.program->shared->owner) ++alias_switches;
++                invalidate_alias_uniforms(*r.program);
++                r.program->shared->owner = r.program;
++                // Context bindings are not per-program. Re-establish the complete
++                // state after switching independent recording plans sharing uniforms.
++                texture_current = 0; bound.fill(~0u); bound_samplers.fill(~0u);
++                bound_blocks = {no_block, no_block, no_block}; latches = {{~0u, ~0u, ~0u}};
++                raster_current = false; run = ~0u; bound_vao = ~0u;
+             }
+             if (program != r.program) {
+                 glUseProgram(r.program->name); program = r.program;
+@@ -3702,6 +3885,12 @@
+     result.geometries = impl_->geometries.size();
+     result.programs = impl_->programs.size();
+     result.program_link_us = impl_->link_us.load();
++    result.program_unique_links = impl_->unique_links.load();
++    result.program_reload_links = impl_->reload_links.load();
++    result.program_key_overflow = impl_->key_overflow.load();
++    result.program_alias_hits = impl_->alias_hits.load();
++    result.program_alias_switches = impl_->alias_switches.load();
++    result.program_alias_live = impl_->alias_live.load();
+     result.unready_draws = impl_->unready_draws.load();
+     for (unsigned i = 0; i < 5; ++i) result.program_waits[i] = impl_->program_waits[i].load();
+     result.program_wait_max_ms = impl_->program_wait_max_ms.load();
+diff --git a/include/starlet/host/controllers.hpp b/include/starlet/host/controllers.hpp
+--- a/include/starlet/host/controllers.hpp
++++ b/include/starlet/host/controllers.hpp
+@@ -24,6 +24,10 @@
+     // Any thread. The sample from the last update; disconnected for an empty slot.
+     Gamepad state(unsigned slot) const;
+     unsigned slots() const noexcept;
++    // Drive a real motor from an explicit guest command; serialized with SDL device lifetime.
++    void rumble(unsigned slot, bool enabled);
++    // Nonblocking stop request for the existing bounded quit callback.
++    void stop_rumble();
+ 
+ private:
+     struct Impl;
+diff --git a/src/host/controllers.cpp b/src/host/controllers.cpp
+--- a/src/host/controllers.cpp
++++ b/src/host/controllers.cpp
+@@ -3,13 +3,15 @@
+ #include <SDL.h>
+ 
+ #include <array>
++#include <atomic>
+ #include <cstdint>
+ #include <mutex>
+ #include <stdexcept>
+ #include <string>
++#include <vector>
+ 
+ #if defined(__ELF__)
+-// sbc-port-overlay's "Face buttons" option; null unless the port links the overlay.
++// From sbc-port-overlay; null unless the port links it.
+ extern "C" uint32_t spo_face_button(uint32_t) __attribute__((weak));
+ #endif
+ 
+@@ -33,16 +35,18 @@
+     Gamepad pad;
+     pad.connected = true;
+     for (unsigned i = 0; i <= unsigned(Input::dpad_right); ++i)
+-        if (SDL_GameControllerGetButton(controller, SDL_GameControllerButton(face_mapped(i)))) pad.buttons |= bit(Input(i));
++        if (SDL_GameControllerGetButton(controller, SDL_GameControllerButton(face_mapped(i))))
++            pad.buttons |= bit(Input(i));
+     pad.left_x = SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_LEFTX);
+     pad.left_y = SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_LEFTY);
+     pad.right_x = SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_RIGHTX);
+     pad.right_y = SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_RIGHTY);
+     pad.left_trigger = SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_TRIGGERLEFT);
+     pad.right_trigger = SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
+-    // Read every time: SDL can remap an open controller.
++    // SDL can remap an open controller.
+     pad.left_stick_bound = bound(controller, SDL_CONTROLLER_AXIS_LEFTX) && bound(controller, SDL_CONTROLLER_AXIS_LEFTY);
+-    pad.right_stick_bound = bound(controller, SDL_CONTROLLER_AXIS_RIGHTX) && bound(controller, SDL_CONTROLLER_AXIS_RIGHTY);
++    pad.right_stick_bound =
++        bound(controller, SDL_CONTROLLER_AXIS_RIGHTX) && bound(controller, SDL_CONTROLLER_AXIS_RIGHTY);
+     return pad;
+ }
+ 
+@@ -52,9 +56,14 @@
+     unsigned slots = 1;
+     Log log;
+     std::array<SDL_GameController*, max_slots> open{};
++    // Serialize SDL handle lifetime and motor commands from any thread.
++    std::mutex device_mutex;
++    std::array<bool, max_slots> rumbling{};
++    std::array<bool, max_slots> unsupported{};
++    std::atomic<bool> stopped{false};
+     mutable std::mutex mutex;
+     std::array<Gamepad, max_slots> latest{};
+-    int reported_unmapped = -1;  // The joystick count last reported; -1 while a controller is open.
++    int reported_unmapped = -1;
+ 
+     void say(const std::string& line) const {
+         if (log) log(line.c_str());
+@@ -66,8 +75,8 @@
+         return false;
+     }
+ 
+-    // Clears the CRC that newer SDL keeps in GUID bytes 2 and 3, as mappings do not have it.
+-    void report_unmapped() {
++    // Newer SDL keeps a CRC in GUID bytes 2 and 3, which mappings do not have.
++    void report_unmapped(std::vector<std::string>& messages) {
+         const int count = SDL_NumJoysticks();
+         if (count == reported_unmapped) return;
+         reported_unmapped = count;
+@@ -80,10 +89,10 @@
+             const char* name = SDL_JoystickNameForIndex(i);
+             joysticks += std::string(i ? ", " : ": ") + guid + " " + (name ? name : "unnamed");
+         }
+-        say("Controller: none of " + std::to_string(count) + " joysticks has an SDL mapping" + joysticks);
+-    }
+-
+-    void attach() {
++        messages.push_back("Controller: none of " + std::to_string(count) + " joysticks has an SDL mapping" + joysticks);
++    }
++
++    void attach(std::vector<std::string>& messages) {
+         const int count = SDL_NumJoysticks();
+         for (int index = 0; index < count; ++index) {
+             unsigned slot = 0;
+@@ -93,37 +102,58 @@
+             SDL_GameController* controller = SDL_GameControllerOpen(index);
+             if (!controller) {
+                 const char* name = SDL_JoystickNameForIndex(index);
+-                say(std::string("Controller: cannot open ") + (name ? name : "unnamed") + ": " + SDL_GetError());
++                messages.push_back(std::string("Controller: cannot open ") + (name ? name : "unnamed") + ": " + SDL_GetError());
+                 continue;
+             }
+             open[slot] = controller;
+             char* mapping = SDL_GameControllerMapping(controller);
+             const char* name = SDL_GameControllerName(controller);
+-            say("Controller " + std::to_string(slot + 1) + ": " + (mapping ? mapping : name ? name : "unnamed"));
++            messages.push_back("Controller " + std::to_string(slot + 1) + ": " + (mapping ? mapping : name ? name : "unnamed"));
+             SDL_free(mapping);
+         }
+     }
+ 
++    void motor(unsigned slot, bool enabled) {
++        if (!open[slot] || unsupported[slot] || rumbling[slot] == enabled) return;
++        const Uint16 strength = enabled ? 0xffff : 0;
++        // Zero duration means no SDL expiration. The guest supplies the stop.
++        if (SDL_GameControllerRumble(open[slot], strength, strength, 0) == 0)
++            rumbling[slot] = enabled;
++        else if (enabled)
++            unsupported[slot] = true;
++    }
++
+     void update() {
+-        SDL_GameControllerUpdate();
+-        for (unsigned slot = 0; slot < slots; ++slot)
+-            if (open[slot] && !SDL_GameControllerGetAttached(open[slot])) {
+-                SDL_GameControllerClose(open[slot]);
+-                open[slot] = nullptr;
+-                say("Controller " + std::to_string(slot + 1) + ": removed");
+-            }
+-        attach();
+-        bool any = false;
+         std::array<Gamepad, max_slots> sampled{};
+-        for (unsigned slot = 0; slot < slots; ++slot)
+-            if (open[slot]) {
+-                sampled[slot] = sample(open[slot]);
+-                any = true;
+-            }
+-        if (any) reported_unmapped = -1;
+-        else report_unmapped();
+-        std::lock_guard<std::mutex> lock(mutex);
+-        latest = sampled;
++        std::vector<std::string> messages;
++        {
++            std::lock_guard<std::mutex> lock(device_mutex);
++            SDL_GameControllerUpdate();
++            for (unsigned slot = 0; slot < slots; ++slot)
++                if (open[slot] && !SDL_GameControllerGetAttached(open[slot])) {
++                    motor(slot, false);
++                    SDL_GameControllerClose(open[slot]);
++                    open[slot] = nullptr;
++                    rumbling[slot] = unsupported[slot] = false;
++                    messages.push_back("Controller " + std::to_string(slot + 1) + ": removed");
++                }
++            attach(messages);
++            bool any = false;
++            for (unsigned slot = 0; slot < slots; ++slot)
++                if (open[slot]) {
++                    sampled[slot] = sample(open[slot]);
++                    any = true;
++                }
++            if (stopped.load(std::memory_order_relaxed))
++                for (unsigned slot = 0; slot < slots; ++slot) motor(slot, false);
++            if (any) reported_unmapped = -1;
++            else report_unmapped(messages);
++        }
++        {
++            std::lock_guard<std::mutex> lock(mutex);
++            latest = sampled;
++        }
++        for (const auto& message : messages) say(message);
+     }
+ };
+ 
+@@ -136,12 +166,31 @@
+ }
+ 
+ Controllers::~Controllers() {
++    impl_->stopped.store(true, std::memory_order_relaxed);
++    std::lock_guard<std::mutex> lock(impl_->device_mutex);
++    for (unsigned slot = 0; slot < impl_->slots; ++slot) impl_->motor(slot, false);
+     for (SDL_GameController* controller : impl_->open)
+         if (controller) SDL_GameControllerClose(controller);
+     SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
+ }
+ 
+ void Controllers::update() { impl_->update(); }
++
++void Controllers::rumble(unsigned slot, bool enabled) {
++    if (slot >= impl_->slots) return;
++    std::lock_guard<std::mutex> lock(impl_->device_mutex);
++    if (!impl_->stopped) impl_->motor(slot, enabled);
++}
++
++void Controllers::stop_rumble() {
++    impl_->stopped.store(true, std::memory_order_relaxed);
++    // Legacy quit callback must not wait on a stalled controller update.
++    // Normal destructor blocks to issue the explicit stop; forced exit closes the SDL FD.
++    std::unique_lock<std::mutex> lock(impl_->device_mutex, std::try_to_lock);
++    if (!lock.owns_lock()) return;
++    for (unsigned slot = 0; slot < impl_->slots; ++slot)
++        impl_->motor(slot, false);
++}
+ 
+ Gamepad Controllers::state(unsigned slot) const {
+     if (slot >= impl_->slots) return {};
+diff --git a/tests/gx/gles/renderer_tests.cpp b/tests/gx/gles/renderer_tests.cpp
+--- a/tests/gx/gles/renderer_tests.cpp
++++ b/tests/gx/gles/renderer_tests.cpp
+@@ -65,6 +65,9 @@
+ extern GLsizeiptr element_bytes;
+ extern std::vector<std::string> shader_sources, extensions;
+ extern std::set<GLuint> deleted_programs;
++extern std::map<GLuint,unsigned> program_deletions;
++extern bool snapshot_alias_draws;
++extern std::vector<std::vector<double>> alias_draws;
+ extern std::vector<GLenum> invalidated;
+ extern std::vector<GLuint> invalidated_framebuffers, invalidated_textures;
+ extern unsigned scissored_clears;
+@@ -614,6 +617,108 @@
+ }
+ // GX blends colour with the TEV alpha and stores the constant alpha; a destination factor that
+ // reads the TEV alpha needs an alpha-only pass for the constant.
++// Same exact shader source working set, different resident capacity.
++// Capacity changes must not alter submission count or the selected program state.
++void direct_program_residency_diagnostics() {
++    const auto run=[](std::size_t cap) {
++        GlesLimits limits; limits.direct.shading=DirectShading::fast; limits.direct.programs=cap;
++        GlesRenderer renderer(limits); Fixture f; const auto command=f.command();
++        const auto before=fake::draws;
++        for(unsigned i=0;i<8;++i) {
++            f.bp(0xe2,i&1?0x0107ff:0x010020);
++            renderer.draw_direct(f.decoder.state(),command,f.memory);
++            renderer.wait_until_idle(); renderer.present(640,480);
++        }
++        check(!renderer.failed() && fake::draws==before+8,"different program budgets preserve all submissions");
++        return renderer.stats().direct;
++    };
++    const auto tiny=run(1), retained=run(512);
++    check(tiny.program_evictions>0 && retained.program_evictions==0 && tiny.program_misses>retained.program_misses,
++          "resident program budget controls eviction, not draw correctness");
++    if (std::getenv("COLO_PROGRAM_STATS")) {
++        std::cerr << "proof: tiny unique=" << tiny.program_unique_links << " relink=" << tiny.program_reload_links << " misses=" << tiny.program_misses << " evict=" << tiny.program_evictions << " retained unique=" << retained.program_unique_links << " relink=" << retained.program_reload_links << " misses=" << retained.program_misses << " evict=" << retained.program_evictions << "\n";
++        check(tiny.program_unique_links>0 && tiny.program_reload_links>retained.program_reload_links,
++          "diagnostics distinguish repeated source links and higher residency reduces repeats");
++        check(tiny.program_unique_links==retained.program_unique_links,"both capacities use the same unique shader sources");
++    }
++}
++void exact_program_alias_interleaving() {
++    auto run=[](bool share,bool alpha_pass) {
++        fake::track_uniforms=true; fake::snapshot_alias_draws=true; fake::alias_draws.clear();
++        std::set<GLuint> programs;
++        {
++            GlesLimits limits; limits.direct.shading=DirectShading::fast;
++            limits.direct.share_exact_programs=share; limits.direct.programs=16;
++            GlesRenderer renderer(limits); Fixture f;
++            f.xf(0x1040, 1u << 2); // out of particle batches
++            f.memory.bytes.resize(128);
++            std::fill(f.memory.bytes.begin(),f.memory.bytes.begin()+64,0x11);
++            std::fill(f.memory.bytes.begin()+64,f.memory.bytes.end(),0x99);
++            const auto image=f.decoder.state().bp(0x97);
++            if(alpha_pass) { f.bp(0x43,1); f.bp(0x40,0x17); f.bp(0x41,0xf4b9); }
++            for (unsigned i=0;i<8;++i) {
++                const bool b=i%2;
++                f.bp(0xe2,b?0x0107ff:0x010020);
++                if(alpha_pass) f.bp(0x42,b?0x180:0x1c0);
++                f.bp(0xf3,b?0x3f0011:0x3f0022);
++                f.f(3,b?12.0f:2.0f);
++                f.bp(0x83,b?1:0);
++                f.bp(0x97,image+(b?2:0));
++                renderer.draw_direct(f.decoder.state(),f.command(),f.memory);
++                if (i<4 || i==7) { renderer.wait_until_idle(); programs.insert(fake::current_program); }
++            }
++            const auto stats=renderer.stats().direct;
++            check(!renderer.failed(), "interleaved alias draws do not fail");
++            check(fake::alias_draws.size()==(alpha_pass?16u:8u), "queued and retired draws all submit");
++            check(share ? stats.program_alias_hits>0 && stats.program_alias_switches>=3 && programs.size()==1
++                        : stats.program_alias_hits==0 && programs.size()==2,
++                  "identical GLSL different plans share one real handle only on opt-in");
++            for (auto handle : programs) check(!fake::deleted_programs.count(handle),"live program not deleted");
++        }
++        for (auto handle : programs) check(fake::program_deletions[handle]==1,"last owner releases GL program exactly once when renderer closes");
++        fake::snapshot_alias_draws=false; fake::track_uniforms=false;
++        return fake::alias_draws;
++    };
++    const auto independent=run(false,false), aliased=run(true,false);
++    for(unsigned i=0;i<independent.size();++i) if(independent[i]!=aliased[i]) {
++        std::cerr << "draw " << i << " sizes " << independent[i].size() << " " << aliased[i].size() << "\n";
++        unsigned diffs=0; for(unsigned j=0;j<std::min(independent[i].size(),aliased[i].size());++j) if(independent[i][j]!=aliased[i][j] && diffs++<12) std::cerr << j << ": " << independent[i][j] << " vs " << aliased[i][j] << "\n";
++    }
++    check(independent==aliased,"A/B/A/B uniforms, texture/sampler, matrices and raster state match independent linked programs");
++    check(aliased.at(0)!=aliased.at(1),"fixture exercises differing draw state");
++    // A separate renderer context must not find a stale previously deleted link.
++    check(run(true,false)==independent,"fresh context uses independent registry and preserves state");
++    check(run(false,true)==run(true,true),"shared program alpha-only second passes and restore state match independent programs");
++}
++void exact_program_alias_eviction() {
++    GlesLimits limits; limits.direct.shading=DirectShading::fast;
++    limits.direct.share_exact_programs=true; limits.direct.programs=4;
++    std::set<GLuint> used;
++    {
++        GlesRenderer renderer(limits); Fixture f;
++        f.xf(0x1040, 1u << 2);
++        auto draw=[&] {
++            renderer.draw_direct(f.decoder.state(),f.command(),f.memory);
++            renderer.wait_until_idle();
++            used.insert(fake::current_program);
++            check(!fake::deleted_programs.count(fake::current_program),"retired prior plan cannot delete actively used alias");
++            renderer.present(640,480);
++        };
++        f.bp(0xe2,0x010020); draw();
++        const auto handle=fake::current_program;
++        f.bp(0xe2,0x0107ff); draw();
++        check(fake::current_program==handle,"two compatible plans share a linked shader");
++        // Add different actual shaders to force evictions; never reuse a deleted handle.
++        for(unsigned i=0;i<8;++i) {
++            f.bp(0xe2,i%2?0x0107ff:0x010020);
++            f.bp(0xc0,0x8f8af ^ ((i&3u)<<4));
++            draw();
++        }
++        const auto stats=renderer.stats().direct;
++        check(stats.program_evictions>0 && stats.program_alias_hits>0,"small working set evicts plans with shared handles");
++    }
++    for(auto handle:used)check(fake::program_deletions[handle]==1,"each used linked program deleted exactly once, including evictions");
++}
+ void constant_alpha_with_source_alpha_blend() {
+     GlesLimits limits; limits.direct.shading=DirectShading::fast;
+     GlesRenderer renderer(limits); Fixture f;
+@@ -3446,10 +3551,55 @@
+     for (unsigned frame = 0; frame < 256; ++frame) skin(frame);
+     check(renderer.stats().direct.geometry_misses == misses + 2, "a list that keeps moving is tried again less often");
+ }
++void exact_geometry_relocation() {
++    struct Indexed : test::Memory {
++        std::map<std::uint32_t,std::vector<std::uint8_t>> arrays;
++        std::uint64_t list_generation=1, write_gen=100;
++        std::uint64_t range_generation(const MemoryArrayView&, std::uint32_t address, std::size_t) override {
++            return address>=0xf000 && address<0xf100 ? ++write_gen : 0;
++        }
++        const void* source_key=nullptr;
++        MemoryArrayView array_view(std::uint32_t address) override {
++            auto it=arrays.find(address); if(it==arrays.end())return {};
++            const auto& v=it->second;
++            return {{v.data(),v.size()},0,address==0xe000,static_cast<std::uint8_t>(address==0xe000?4:0)};
++        }
++        SourceIdentity source_identity(const void* bytes,std::size_t) override {return {source_key?source_key:bytes,list_generation};}
++    };
++    Fixture f; Indexed memory; memory.bytes=f.memory.bytes;
++    for(unsigned i=0;i<8;++i)for(float c:{100.0f+25*i,100.0f+10*i,-0.5f}) append_float(memory.arrays[0x9000],c);
++    memory.arrays[0xa000]=memory.arrays[0x9000];
++    memory.arrays[0xf000]=memory.arrays[0x9000];
++    memory.arrays[0xb000]=memory.arrays[0x9000];memory.arrays[0xb000][1]^=1;
++    memory.arrays[0xc000]=memory.arrays[0xb000];
++    for(unsigned i=0;i<8;++i){auto& v=memory.arrays[0xd000];const auto& a=memory.arrays[0x9000];v.insert(v.end(),a.begin()+12*i,a.begin()+12*(i+1));v.insert(v.end(),4,0);}
++    memory.arrays[0xe000]=memory.arrays[0x9000];for(unsigned i=0;i<memory.arrays[0xe000].size();i+=4)std::reverse(memory.arrays[0xe000].begin()+i,memory.arrays[0xe000].begin()+i+4);
++    f.cp(0x50,(2u<<9)|(1u<<13));f.cp(0xb0,12);
++    std::vector<std::uint8_t> fifo;
++    for(unsigned v=0;v<96;++v){unsigned i=v%8;fifo.push_back(static_cast<std::uint8_t>(i));fifo.insert(fifo.end(),{255,32,64,255});append_float(fifo,.25f);append_float(fifo,.75f); append_float(fifo,i&1?1:0);append_float(fifo,i&2?1:0);}
++    Draw draw;draw.primitive=0x80;draw.vertex_count=96;std::string error;check(f.decoder.state().vertex_layout(0,draw.layout,error),error.c_str());draw.vertices={fifo.data(),fifo.size()};
++    GlesRenderer renderer;const bool enabled=std::getenv("COLO_GEOMETRY_RELOCATE")!=nullptr;
++    const auto hits=renderer.stats().direct.geometry_hits;
++    auto render=[&](unsigned addr,unsigned stride){memory.source_key=&memory.arrays.at(addr);f.cp(0xa0,addr);f.cp(0xb0,stride);renderer.draw_direct(f.decoder.state(),draw,memory);renderer.wait_until_idle();renderer.end_frame();};
++    render(0x9000,12);check(renderer.stats().direct.geometry_hits==hits,"first geometry cannot memo hit");
++    render(0xa000,12);check(renderer.stats().direct.geometry_hits==hits+(enabled?1:0),"relocated identical vertices reuse exactly");
++    render(0xf000,12);check(renderer.stats().direct.geometry_hits==hits+(enabled?1:0),"concurrent tracked generation change must miss");
++    render(0xb000,12);check(renderer.stats().direct.geometry_hits==hits+(enabled?1:0),"changed array bytes must miss");
++    render(0xc000,12);check(renderer.stats().direct.geometry_hits==hits+(enabled?2:0),"second relocated identical content reuses exactly");
++    memory.arrays[0xc000][2]^=1; ++memory.list_generation;
++    render(0xc000,12);check(renderer.stats().direct.geometry_hits==hits+(enabled?2:0),"rebound source mutation must miss");
++    render(0xd000,16);check(renderer.stats().direct.geometry_hits==hits+(enabled?2:0),"changed stride must miss");
++    render(0xe000,12);check(renderer.stats().direct.geometry_hits==hits+(enabled?2:0),"changed endian encoding must miss");
++    fifo[1]^=1; ++memory.list_generation;render(0x9000,12);check(renderer.stats().direct.geometry_hits==hits+(enabled?2:0),"changed FIFO bytes must miss");
++    
++    std::cout<<"conversion memo fixture hits="<<(renderer.stats().direct.geometry_hits-hits)<<"\n";
++}
++
+ int main() {
+     explicit_completion();
+     slow_retirement_is_a_hitch();
+     try {
++        exact_geometry_relocation();
+         adjacent_draw_batches(); clip_disabled_draw_behind_eye(); batch_geometry_bound(); parallel_batch_preparation(); program_uniform_values(); program_working_set(); depth_query_transfer_bounds(); captured_texture_cache(); complete_mip_cache_budget(); resident_texture_cache();
+         failed_upload_poison();
+         inherited_transfer_state();
+@@ -3461,6 +3611,9 @@
+         rejected_program_skips_draws();
+         unready_program_policy();
+         program_reuse_across_tev_colours();
++        direct_program_residency_diagnostics();
++        exact_program_alias_interleaving();
++        exact_program_alias_eviction();
+         program_follows_lod_bias();
+         constant_alpha_with_source_alpha_blend();
+         resident_copies(); resident_copy_crops(); resident_copy_palettes(); resident_copy_extension(); strided_resident_copies(); composed_resident_copies(); resident_copy_chain(); dma_over_resident_copies(); stamped_resident_copies(); written_back_copies(); known_copies();
+diff --git a/tests/gx/gles/fake_gles.cpp b/tests/gx/gles/fake_gles.cpp
+--- a/tests/gx/gles/fake_gles.cpp
++++ b/tests/gx/gles/fake_gles.cpp
+@@ -91,6 +91,12 @@
+ // In compile order.
+ std::vector<std::string> shader_sources;
+ std::set<GLuint> deleted_programs;
++std::map<GLuint,unsigned> program_deletions;
++bool snapshot_alias_draws = false;
++std::vector<std::vector<double>> alias_draws;
++std::map<GLuint, std::map<GLenum, double>> alias_sampler_state;
++std::array<GLenum,4> alias_blend{};
++std::array<GLenum,2> alias_equation{};
+ std::vector<std::string> extensions;
+ std::vector<GLenum> invalidated;
+ // Per invalidated attachment: the framebuffer and the texture attached there.
+@@ -215,14 +221,14 @@
+     glVertexAttribFormat(index, size, type, GL_FALSE, offset);
+     fake::vertex_arrays[fake::vertex_array].attributes.at(index).integer = true;
+ }
+-void glBlendEquation(GLenum mode) {}
+-void glBlendEquationSeparate(GLenum modeRGB, GLenum modeAlpha) {}
++void glBlendEquation(GLenum mode) { fake::alias_equation = {mode,mode}; }
++void glBlendEquationSeparate(GLenum modeRGB, GLenum modeAlpha) { fake::alias_equation = {modeRGB,modeAlpha}; }
+ void glFrontFace(GLenum) {}
+ void glDepthFunc(GLenum func) { fake::depth_func = func; }
+ void glDepthRangef(GLfloat,GLfloat) {}
+ void glCullFace(GLenum) {}
+-void glBlendFuncSeparate(GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha) {}
+-void glBlendFunc(GLenum sfactor, GLenum dfactor) {}
++void glBlendFuncSeparate(GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha) { fake::alias_blend = {sfactorRGB,dfactorRGB,sfactorAlpha,dfactorAlpha}; }
++void glBlendFunc(GLenum sfactor, GLenum dfactor) { fake::alias_blend = {sfactor,dfactor,sfactor,dfactor}; }
+ void glBlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1,
+                        GLint dstY1, GLbitfield mask, GLenum filter) {
+     ++fake::blits;
+@@ -278,7 +284,7 @@
+ GLuint glCreateShader(GLenum type) { return ++fake::next; }
+ void glDeleteBuffers(GLsizei n, const GLuint *buffers) { for (GLsizei i = 0; i < n; ++i) fake::buffers.erase(buffers[i]); }
+ void glDeleteFramebuffers(GLsizei n, const GLuint *framebuffers) {}
+-void glDeleteProgram(GLuint program) { fake::deleted_programs.insert(program); }
++void glDeleteProgram(GLuint program) { fake::deleted_programs.insert(program); ++fake::program_deletions[program]; }
+ void glDeleteRenderbuffers(GLsizei n, const GLuint *renderbuffers) {}
+ void glDeleteShader(GLuint shader) {}
+ void glDeleteSync(GLsync sync) {}
+@@ -327,6 +333,33 @@
+         const auto location = fake::uniform_locations.find({fake::current_program, "uGxConstantAlpha"});
+         if (location != fake::uniform_locations.end()) fake::alpha_only_constant = fake::uniform_values[location->second];
+     }
++    if (fake::snapshot_alias_draws) {
++        auto& v = fake::alias_draws.emplace_back();
++        for (const auto& u : fake::uniform_locations) if (u.first.first == fake::current_program) {
++            auto i = fake::uniform_values.find(u.second);
++            if (i == fake::uniform_values.end()) v.insert(v.end(), 4, 0);
++            else v.insert(v.end(), i->second.begin(), i->second.end());
++        }
++        for (auto x : fake::color_mask) v.push_back(x);
++        v.push_back(fake::depth_func); v.push_back(fake::depth_mask);
++        v.push_back(fake::enabled.count(GL_BLEND));
++        for (auto x : fake::alias_blend) v.push_back(x);
++        for (auto x : fake::alias_equation) v.push_back(x);
++        v.push_back(fake::first[fake::bound[3]]);
++        for (auto x : fake::alias_sampler_state[fake::samplers[3]]) { v.push_back(x.first); v.push_back(x.second); }
++        for (auto x : fake::matrix_latches) v.push_back(x);
++        for (unsigned binding : {0u,2u}) {
++            auto b = fake::uniform_bindings.find(binding);
++            if (b == fake::uniform_bindings.end()) continue;
++            auto offset = b->second.first, size = b->second.second;
++            // Fixture uses packed position rows and one deduplicated 2-row texgen matrix.
++            // The declared matrix block extends over unrelated subsequent packed blocks.
++            if (binding == 2) size = std::min<GLsizeiptr>(size, 5*16);
++            if (offset >= 0 && size >= 0 && static_cast<std::size_t>(offset+size) <= fake::uniform_bytes.size())
++                for (auto i=offset;i<offset+size;++i) v.push_back(fake::uniform_bytes[i]);
++        }
++        v.push_back(count);
++    }
+     ++fake::draws;fake::submitted_index_count=count;
+     fake::draw_first = fake::first[fake::bound[3]];
+     fake::draw_texture = fake::bound[3];
+@@ -490,8 +523,8 @@
+                         ((std::size_t(y + row) * fake::read_pattern_row + std::size_t(x + column)) * 4 + k) % 251);
+ }
+ void glRenderbufferStorage(GLenum target, GLenum internalformat, GLsizei width, GLsizei height) {}
+-void glSamplerParameteri(GLuint sampler, GLenum pname, GLint param) {}
+-void glSamplerParameterf(GLuint sampler, GLenum pname, GLfloat param) {}
++void glSamplerParameteri(GLuint sampler, GLenum pname, GLint param) { if (fake::snapshot_alias_draws) fake::alias_sampler_state[sampler][pname]=param; }
++void glSamplerParameterf(GLuint sampler, GLenum pname, GLfloat param) { if (fake::snapshot_alias_draws) fake::alias_sampler_state[sampler][pname]=param; }
+ void glScissor(GLint x, GLint y, GLsizei width, GLsizei height) { fake::scissor = {x, y, width, height}; }
+ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string, const GLint *length) {
+     std::string source;

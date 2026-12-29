@@ -109,6 +109,12 @@ export GCRT_VI=lock MESA_SHADER_CACHE_DIR="$root/cache" XDG_CACHE_HOME="$root/ca
 export COLO_REQUIRE_PHYSICAL_DISPLAY=1 COLO_GX_DONE_FLUSH=1 COLO_ADAPTIVE_DRAW=1 COLO_GAPP_IDLE=1
 export STARLET_EARLY_AX_ASYNC=1 GCRT_REVERB=sync
 export COLO_AUDIO_BUFFER_MS=240 COLO_AUDIO_PREFILL_MS=120 COLO_AUDIO_DRIFT_FIX=1 COLO_AUDIO_RECOVERY=1
+# Byte-identical immutable geometry and shader-plan reuse; no rendering-quality change.
+if [ "${PK_RENDER_OPTIMIZATIONS:-1}" = 0 ]; then
+    unset COLO_SHADER_ALIAS COLO_GEOMETRY_RELOCATE
+else
+    export COLO_SHADER_ALIAS=1 COLO_GEOMETRY_RELOCATE=256
+fi
 exec "./@TARGET@" "$root/@DISC@" "$saves" "$root/cache" --draw-rate 30 >"$root/last-run.log" 2>&1
 """
 
