@@ -1,0 +1,745 @@
+--- a/src/gx/gles/direct.cpp
++++ b/src/gx/gles/direct.cpp
+@@ -1,3 +1,6 @@
++#include "geometry_merge.hpp"
++#include "name_refill_wait.hpp"
++#include "prelink_pool.hpp"
+ #include "starlet/gx/sync_stats.hpp"
+ #include "starlet/gx/gles/direct.hpp"
+ #include "starlet/gx/gles/program_builder.hpp"
+@@ -20,6 +23,14 @@
+ #include <set>
+ #include <cstdlib>
+ #include <cstring>
++namespace {
++void* colo_prelink_owner=nullptr;
++void (*colo_prelink_drop)(void*)=nullptr;
++}
++extern "C" void colo_drop_state_prelinked_programs() {
++    if (colo_prelink_owner&&colo_prelink_drop) colo_prelink_drop(colo_prelink_owner);
++}
++
+ #include <stdexcept>
+ #include <type_traits>
+ #include <list>
+@@ -30,6 +41,7 @@
+ #include <unordered_set>
+ 
+ namespace starlet::gx {
++DirectProgramResult plan_direct_program_source_cached(const State&,const VertexLayout&,FramebufferFetch,DirectShading,bool,std::uint8_t,bool,std::uint32_t,const DirectProgram*,bool*);
+ using namespace gl;
+ namespace {
+ std::uint64_t stamp_word(std::uint64_t stamp, std::size_t block) { return stamp * 0x9e3779b97f4a7c15ull + block; }
+@@ -173,6 +185,8 @@
+ void merge_identical_vertices(std::vector<std::uint8_t>& vertices, std::vector<std::uint32_t>& indices, std::size_t stride) {
+     const std::size_t count = vertices.size() / stride;
+     if (count < 2) return;
++    static const bool contiguous=[] {const char* m=std::getenv("COLO_GEOMETRY_TABLE");return !m||std::strcmp(m,"0")!=0;}();
++    if(contiguous && pk_geometry::merge(vertices,indices,stride,pk_geometry::fast_hash)) return;
+     std::vector<std::uint32_t> remap(count);
+     std::unordered_multimap<std::uint64_t, std::uint32_t> seen;
+     seen.reserve(count);
+@@ -230,7 +244,7 @@
+         Cached<std::array<float, 1>> fog_center;
+         Cached<std::array<float, 10>> fog_table;
+         Cached<std::array<std::uint32_t, 1>> z_bias;
+-        std::uint64_t used = 0, segment = 0;
++        std::uint64_t used = 0, segment = 0, identity = 0;
+         bool batchable = false;
+         Program* batched = nullptr;
+         std::array<Program*, batched_options_mask + 1> variants{};
+@@ -607,10 +621,17 @@
+     // Generated on the GL thread ahead of use, so records can name objects whose creation is still queued.
+     struct NamePool {
+         std::mutex mutex;
++        std::condition_variable changed;
+         std::vector<GLuint> textures, buffers, samplers, framebuffers;
+         bool refilling = false;
+     } names;
+     enum class Kind { texture, buffer, sampler, framebuffer };
++    static bool buffered_names(){static const bool on=[] {const char*m=std::getenv("COLO_GL_NAME_POOL");return !m||std::strcmp(m,"0")!=0;}();return on;}
++    // Only unbound names, never GL buffer storage. Total unused name budget <=448.
++    static std::size_t name_capacity(Kind k){return buffered_names()&&k==Kind::buffer?256u:64u;}
++    static bool wait_existing_refill(){static const bool on=[] {const char* e=std::getenv("COLO_NAME_WAIT_EXISTING");return e&&std::strcmp(e,"1")==0;}();return on;}
++    static bool pre_present_buffer_refill(){static const bool on=[] {const char* e=std::getenv("COLO_NAME_PRE_PRESENT");return e&&std::strcmp(e,"1")==0;}();return on;}
++    static std::size_t name_watermark(Kind k){return buffered_names()&&k==Kind::buffer?128u:16u;}
+ 
+     GlesDirectLimits limits;
+     FramebufferFetch fetch;
+@@ -622,6 +643,113 @@
+     // Declared after the cache it fills, so it stops first.
+     std::unique_ptr<GlesProgramBuilder> builder;
+     std::unique_ptr<ProgramList> program_list; // GL thread.
++    // Immutable listed CPU source recipes. Preserve live dynamic metadata and full words.
++    struct CpuPlanSourceMemo {
++        std::mutex mutex;
++        std::map<std::vector<std::uint32_t>,std::shared_ptr<const DirectProgram>> entries;
++        std::size_t bytes=0;
++        std::atomic<std::uint64_t> hits{0},misses{0},rejected{0};
++        static constexpr unsigned max_entries=448;
++        static constexpr std::size_t max_bytes=4u<<20;
++        static bool enabled(){static const bool on=[] {const char* e=std::getenv("COLO_CPU_PLAN_PREWARM");return e&&std::strcmp(e,"1")==0;}();return on;}
++        static bool prioritized(){const char* e=std::getenv("COLO_CPU_PLAN_PRIORITY_LIST");return e&&*e;}
++        bool room() const {return entries.size()<max_entries && bytes<max_bytes;}
++        void remember(const std::vector<std::uint32_t>& key,std::shared_ptr<const DirectProgram> plan){
++            if(!plan||!plan->fast||!room()||entries.count(key))return;
++            const std::size_t cost=sizeof(DirectProgram)+plan->vertex.capacity()+plan->fragment.capacity()+key.size()*sizeof(std::uint32_t)+128;
++            if(cost>max_bytes-bytes)return;
++            entries.emplace(key,std::move(plan));bytes+=cost;
++        }
++        std::shared_ptr<const DirectProgram> find(const std::vector<std::uint32_t>& key){
++            std::lock_guard<std::mutex> lock(mutex);auto i=entries.find(key);
++            return i==entries.end()?nullptr:i->second;
++        }
++        void drop(){
++            std::lock_guard<std::mutex> lock(mutex);
++            if(enabled())std::fprintf(stderr,"PK CPU plan memo: dropped=%zu accounted_bytes=%zu hits=%llu misses=%llu guard_rejected=%llu\n",entries.size(),bytes,(unsigned long long)hits.load(),(unsigned long long)misses.load(),(unsigned long long)rejected.load());
++            entries.clear();bytes=0;
++        }
++    } cpu_plan_sources;
++    coloqa::PrelinkPool prelinked; // current GL thread only, never a second context.
++    unsigned prelink_hits=0,prelink_requested=0;
++    void drop_prelinked() {
++        const auto unused=prelinked.size();
++        prelinked.clear([](unsigned n){glDeleteProgram(n);});
++        cpu_plan_sources.drop();
++        if (unused) std::fprintf(stderr,"PK prelink: released %zu unused programs before state/exit\n",unused);
++    }
++    void prepare_prelinked() {
++        const char* path=std::getenv("COLO_STATE_PRELINK_LIST");
++        if (!path||!*path||limits.background_programs||limits.shading!=DirectShading::fast)return;
++        const bool disk_requested=std::getenv("COLO_STATE_PRELINK_DISK")&&
++            std::string(std::getenv("COLO_STATE_PRELINK_DISK"))=="1";
++        const bool disk_enabled=disk_requested&&program_cache->enabled();
++        const auto start=std::chrono::steady_clock::now();
++        unsigned disk_verified=0,disk_stored=0,disk_failed=0,disk_attempted=0;
++        std::unordered_map<std::uint64_t,std::vector<std::pair<std::string,std::string>>> disk_seen;
++        if(disk_requested&&!disk_enabled)std::fprintf(stderr,"PK prelink: no supported persistent cache; resident tier only\n");
++        try {
++            auto listed=read_program_list(path);
++            if(CpuPlanSourceMemo::enabled()&&CpuPlanSourceMemo::prioritized()){
++                try{for(auto key:read_program_list(std::getenv("COLO_CPU_PLAN_PRIORITY_LIST"))){
++                    if(!cpu_plan_sources.room())break;
++                    if(key.empty()||key[0]==internal_program_word)continue;
++                    key[0]=(key[0]&~0xf0000u)|(static_cast<std::uint32_t>(fetch)<<16);
++                    cpu_plan_sources.remember(key,plan_listed_program(key,fetch));
++                }}catch(const std::exception&e){std::fprintf(stderr,"PK priority recipe fallback: %s\n",e.what());}
++            }
++            for (auto const& words:listed) {
++                if(prelinked.full()&&!disk_enabled)break;
++                if(words.empty()||words[0]==internal_program_word)continue;
++                try {
++                    auto plan=plan_listed_program(words,fetch);
++                    if(!plan||!plan->fast)continue;
++                    if(CpuPlanSourceMemo::enabled()) {
++                        auto normalized=words;normalized[0]=(normalized[0]&~0xf0000u)|(static_cast<std::uint32_t>(fetch)<<16);
++                        cpu_plan_sources.remember(normalized,plan);
++                    }
++
++                    auto const&v=plan->vertex;auto const&f=plan->fragment;
++                    auto key=program_cache->key(v,f);
++                    if(prelinked.has(key,v,f))continue;
++                    if(prelinked.can_add(v,f)){
++                        ++prelink_requested;
++                        auto name=gx::link_program(v,f,*program_cache);
++                        try {if(!prelinked.add(key,v,f,name))glDeleteProgram(name);}
++                        catch(...){glDeleteProgram(name);throw;}
++                        continue;
++                    }
++                    if(!disk_enabled||disk_attempted>=512)continue;
++                    // Exact comparison, not just the 64-bit cache key; collisions are never reused.
++                    auto& seen=disk_seen[key];
++                    if(std::find_if(seen.begin(),seen.end(),[&](auto const&item){return item.first==v&&item.second==f;})!=seen.end())continue;
++                    seen.emplace_back(v,f);++disk_attempted;
++                    // Verify existing binaries through the same source-checking loader used by game draws.
++                    if(auto cached=program_cache->load(v,f)){glDeleteProgram(cached);++disk_verified;continue;}
++                    const auto before=program_cache->stats();
++                    auto name=gx::link_program(v,f,*program_cache);
++                    glDeleteProgram(name); // Disk tier owns no surviving GL program name.
++                    const auto after=program_cache->stats();
++                    if(after.stored>before.stored&&program_cache->contains(v,f))++disk_stored;
++                    else ++disk_failed;
++                } catch(const std::exception&e){std::fprintf(stderr,"PK prelink: original on-demand fallback: %s\n",e.what());}
++            }
++            if(CpuPlanSourceMemo::enabled()){
++                // Batched/instanced lists describe linked variants; the base plan is also created on demand.
++                for(auto key:listed){
++                    if(key.size()<=fast_program_words||!cpu_plan_sources.room())continue;
++                    key.resize(fast_program_words);
++                    key[0]=(key[0]&~0xf0000u)|(static_cast<std::uint32_t>(fetch)<<16);
++                    if(cpu_plan_sources.entries.count(key))continue;
++                    try{cpu_plan_sources.remember(key,plan_listed_program(key,fetch));}catch(...){}
++                }
++                std::fprintf(stderr,"PK CPU plan memo: warmed=%zu accounted_bytes=%zu\n",cpu_plan_sources.entries.size(),cpu_plan_sources.bytes);
++            }
++        } catch(const std::exception&e){std::fprintf(stderr,"PK prelink list fallback: %s\n",e.what());}
++        const auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count();
++        std::fprintf(stderr,"PK prelink: %zu linked exact source variants (%zu source bytes) in %lld ms\n",prelinked.size(),prelinked.bytes(),(long long)ms);
++        if(disk_requested)std::fprintf(stderr,"PK prelink disk tier: %u attempts, %u cached verified, %u newly stored, %u failed persistence\n",disk_attempted,disk_verified,disk_stored,disk_failed);
++    }
+     std::atomic<std::uint64_t> link_us{0}, unready_draws{0};
+     // GL thread only: diagnostic history of exact shader cache keys, bounded.
+     std::unordered_set<std::uint64_t> linked_source_keys;
+@@ -743,8 +871,13 @@
+         }
+         return status;
+     }
++    // IDs replace stale pointer identities in state plans; allocator reuse cannot
++    // make an evicted Program match. The state slot remains the same size.
++    static bool identity_eviction(){static const bool on=[] {const char* e=std::getenv("COLO_STATE_PLAN_IDENTITY");return !e||std::strcmp(e,"0")!=0;}();return on;}
++    static std::uint64_t state_identity(const Program& p){return identity_eviction()?p.identity:static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&p));}
++    std::uint64_t next_program_identity=0;
+     struct StatePlan {
+-        const Program* program = nullptr;
++        std::uint64_t program = 0;
+         std::uint64_t hash = 0, segment = 0, used = 0;
+         TextureCmprModel cmpr{};
+         State::DrawRegisters registers;
+@@ -816,7 +949,7 @@
+         const bool indirect = program.plan->indirect.lookup_mask;
+         const auto hash = registers.hash(true, indirect);
+         auto& ways = state_plans[(hash ^ (reinterpret_cast<std::uintptr_t>(&program) >> 4)) % state_plans.size()];
+-        const auto holds = [&](const StatePlan& s) { return s.program == &program && s.hash == hash && s.cmpr == cmpr; };
++        const auto holds = [&](const StatePlan& s) { return s.program == state_identity(program) && s.hash == hash && s.cmpr == cmpr; };
+         auto& cached = ways[holds(ways[0]) ? 0 : holds(ways[1]) ? 1 : ways[0].used > ways[1].used];
+         cached.used = ++sequence;
+         if (holds(cached) && registers.matches(cached.registers, true, indirect)) {
+@@ -837,10 +970,10 @@
+             }
+         } else {
+             ++stats.state_misses;
+-            cached.program = nullptr;
++            cached.program = 0;
+             const auto status = grouped_state(state, program, cmpr, cached);
+             if (!status) return status;
+-            cached.program = &program; cached.hash = hash; cached.cmpr = cmpr;
++            cached.program = state_identity(program); cached.hash = hash; cached.cmpr = cmpr;
+             cached.registers = registers;
+         }
+         index = static_cast<std::uint32_t>(states.size());
+@@ -1033,12 +1166,18 @@
+             if (uniform_alignment <= 0) uniform_alignment = 256;
+             glGenVertexArrays(1, &vao); glGenBuffers(1, &vbo); glGenBuffers(1, &ibo); glGenBuffers(1, &ubo); glGenBuffers(1, &dynamic_vbo);
+             glBindVertexArray(vao); glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo); glBindVertexArray(0);
++            if(buffered_names()) refill();
+             program_cache = std::make_unique<GlesProgramCache>(limits.program_cache);
+             internal_cache = std::make_unique<GlesProgramCache>(program_cache->enabled() ? limits.program_cache + "/internal" : "");
+             gl_check("direct renderer initialization");
+             if (limits.shading == DirectShading::fast && program_cache->enabled() && limits.background_programs)
+                 builder = std::make_unique<GlesProgramBuilder>(*program_cache, limits.program_lists, fetch, 2u, limits.builder_policy,
+                     GlesInternalPrograms{internal_cache.get(), [this](const auto& words) { return internal_sources(words); }});
++            if (!limits.background_programs && std::getenv("COLO_STATE_PRELINK_LIST")) {
++                prepare_prelinked();
++                colo_prelink_owner=this;
++                colo_prelink_drop=[](void* owner){static_cast<Impl*>(owner)->drop_prelinked();};
++            }
+         }, true);
+     }
+     ~Impl() {
+@@ -1050,6 +1189,8 @@
+             run_gl([this] {
+                 for (auto& op : pending) op();
+                 for (auto& op : retiring) op();
++                drop_prelinked();
++                if (colo_prelink_owner==this) {colo_prelink_owner=nullptr;colo_prelink_drop=nullptr;}
+                 for (const auto& p : programs) release_program(*p);
+                 for (const auto& t : textures) if (t->name) glDeleteTextures(1, &t->name);
+                 for (const auto& s : samplers) glDeleteSamplers(1, &s.second);
+@@ -1086,18 +1227,33 @@
+         };
+         std::unique_lock<std::mutex> lock(names.mutex);
+         if (pool().empty()) {
+-            lock.unlock();
+-            run_gl([this] { refill(); }, true);
+-            lock.lock();
++            if(kind==Kind::buffer&&names.refilling&&wait_existing_refill())
++                pk_name_refill::wait_existing(names.changed,lock,[&]{return !pool().empty();});
++            if(pool().empty()){
++                lock.unlock();
++                run_gl([this] { refill(); }, true);
++                lock.lock();
++            }
+         }
+         const auto name = pool().back();
+         pool().pop_back();
+-        if (pool().size() < 16 && !names.refilling) {
++        if (pool().size() < name_watermark(kind) && !names.refilling) {
+             names.refilling = true;
+             lock.unlock();
+             run_gl([this] { refill(); }, false);
+         }
+         return name;
++    }
++    // GL thread; reserve only unbound buffer names. The queued refill flag belongs
++    // to its originally queued task and must not be cleared by this opportunistic refill.
++    void prepare_present_names(){
++        if(!buffered_names()||!pre_present_buffer_refill())return;
++        std::size_t need=0;
++        {std::lock_guard<std::mutex> lock(names.mutex);need=name_capacity(Kind::buffer)-std::min(names.buffers.size(),name_capacity(Kind::buffer));}
++        if(!need)return;
++        GLuint fresh[256];glGenBuffers(GLsizei(need),fresh);
++        {std::lock_guard<std::mutex> lock(names.mutex);names.buffers.insert(names.buffers.end(),fresh,fresh+need);}
++        names.changed.notify_all();
+     }
+     // GL thread.
+     void refill() {
+@@ -1105,16 +1261,20 @@
+         std::size_t need[4];
+         {
+             std::lock_guard<std::mutex> lock(names.mutex);
+-            for (unsigned i = 0; i < 4; ++i) need[i] = 64 - std::min<std::size_t>(pools[i]->size(), 64);
+-        }
+-        GLuint fresh[4][64];
++            for (unsigned i = 0; i < 4; ++i) {
++                const auto cap=name_capacity(static_cast<Kind>(i));
++                need[i]=cap-std::min(pools[i]->size(),cap);
++            }
++        }
++        GLuint fresh[4][256];
+         if (need[0]) glGenTextures(GLsizei(need[0]), fresh[0]);
+         if (need[1]) glGenBuffers(GLsizei(need[1]), fresh[1]);
+         if (need[2]) glGenSamplers(GLsizei(need[2]), fresh[2]);
+         if (need[3]) glGenFramebuffers(GLsizei(need[3]), fresh[3]);
+-        std::lock_guard<std::mutex> lock(names.mutex);
++        {std::lock_guard<std::mutex> lock(names.mutex);
+         for (unsigned i = 0; i < 4; ++i) pools[i]->insert(pools[i]->end(), fresh[i], fresh[i] + need[i]);
+-        names.refilling = false;
++        names.refilling = false;}
++        names.changed.notify_all();
+     }
+     void retire_texture(GLuint name) { if (name) retiring.push_back([this, name] { settle_copy(name); glDeleteTextures(1, &name); }); }
+     void settle_copy(GLuint texture) { if (target.settle_copy) target.settle_copy(texture); }
+@@ -1128,6 +1288,17 @@
+         glDeleteBuffers(1, &name);
+     }
+     void retire_buffer(GLuint name) { if (name) retiring.push_back([this, name] { delete_buffer(name); }); }
++    DirectProgramResult plan_with_cached_sources(const State& state,const VertexLayout& layout,FramebufferFetch ff,DirectShading shade,
++                                                 bool batched=false,std::uint8_t latch=0,bool instanced=false,std::uint32_t options=0){
++        if(!CpuPlanSourceMemo::enabled()||shade!=DirectShading::fast)
++            return plan_direct_program(state,layout,ff,shade,batched,latch,instanced,options);
++        auto source=cpu_plan_sources.find(words);
++        if(!source){++cpu_plan_sources.misses;return plan_direct_program(state,layout,ff,shade,batched,latch,instanced,options);}
++        bool used=false;
++        auto result=plan_direct_program_source_cached(state,layout,ff,shade,batched,latch,instanced,options,source.get(),&used);
++        if(used)++cpu_plan_sources.hits;else ++cpu_plan_sources.rejected;
++        return result;
++    }
+     Program& program(const State& state, const Draw& draw) {
+         if (!(last_registers.valid && last_registers.bp == state.bp_revision()))
+             last_registers = {true, state.bp_revision(), direct_program_register_word(state, limits.shading)};
+@@ -1144,7 +1315,7 @@
+         Program* found = find_program(hash, [&](const auto& other) { return key.matches(state, other); });
+         if (!found) {
+             direct_program_words(state, draw.layout, fetch, limits.shading, words, latch_components);
+-            auto planned = plan_direct_program(state, draw.layout, fetch, limits.shading, false, latch_components);
++            auto planned = plan_with_cached_sources(state, draw.layout, fetch, limits.shading, false, latch_components);
+             if (!planned) throw std::runtime_error(planned.status.message);
+             found = &create_program(hash, std::move(planned.program));
+             found->batchable = batchable(*found->plan);
+@@ -1177,7 +1348,7 @@
+     Program* batched_program(Program& base, const State& state, const Draw& draw) {
+         if (!base.batched)
+             base.batched = derived_program(base, batched_program_word, [&] {
+-                return plan_direct_program(state, draw.layout, fetch, limits.shading, true); });
++                return plan_with_cached_sources(state, draw.layout, fetch, limits.shading, true); });
+         if (!base.batched) { base.batchable = false; return nullptr; }
+         use(*base.batched);
+         return base.batched;
+@@ -1187,7 +1358,7 @@
+         auto& variant = p.variants[options];
+         if (!variant)
+             variant = derived_program(p, options, [&] {
+-                auto planned = plan_direct_program(state, draw.layout, fetch, limits.shading, true, 0, false, options);
++                auto planned = plan_with_cached_sources(state, draw.layout, fetch, limits.shading, true, 0, false, options);
+                 if (!planned) throw std::runtime_error(planned.status.message);
+                 return planned; });
+         use(*variant);
+@@ -1203,7 +1374,7 @@
+     Program* instanced_program(Program& base, const State& state, const Draw& draw) {
+         if (!base.instanced)
+             base.instanced = derived_program(base, instanced_program_word, [&] {
+-                return plan_direct_program(state, draw.layout, fetch, limits.shading, false, latch_components, true); });
++                return plan_with_cached_sources(state, draw.layout, fetch, limits.shading, false, latch_components, true); });
+         if (!base.instanced) { base.instanceable = false; return nullptr; }
+         use(*base.instanced);
+         return base.instanced;
+@@ -1275,6 +1446,7 @@
+     Program& create_program(std::uint64_t hash, std::shared_ptr<const DirectProgram> plan) {
+         auto entry = std::make_unique<Program>();
+         entry->words = words; entry->hash = hash; entry->plan = std::move(plan);
++        if(identity_eviction()){if(next_program_identity==~std::uint64_t{0})throw std::overflow_error("GX program identity exhausted");entry->identity=++next_program_identity;}
+         Program* found = entry.get();
+         programs.push_back(std::move(entry));
+         program_index.emplace(hash, found);
+@@ -1333,12 +1505,26 @@
+             p.fog_center.set = p.fog_table.set = p.z_bias.set = false;
+         p.uniform_chain_valid = false;
+     }
++    static bool alias_state_reuse() {
++        static const bool enabled=[] { const char* m=std::getenv("COLO_ALIAS_STATE_REUSE"); return !m || std::strcmp(m,"0")!=0; }();
++        return enabled;
++    }
++    // Identical linked GL program/source: the previous owner describes the actual
++    // dynamic uniform values. Copying Cached includes identical uniform locations.
++    // Recorded deltas remain invalid: evaluate every relevant uniform against actual state.
++    static void carry_alias_uniforms(Program& p, const Program& old) {
++        p.registers=old.registers; p.konst=old.konst; p.scales=old.scales; p.image_sizes=old.image_sizes;
++        p.indirect_scales=old.indirect_scales; p.indirect_rows=old.indirect_rows; p.sampler_lod=old.sampler_lod;
++        p.bias=old.bias; p.alpha=old.alpha; p.pixel=old.pixel; p.constant_alpha=old.constant_alpha;
++        p.fog=old.fog; p.fog_color=old.fog_color; p.fog_center=old.fog_center; p.fog_table=old.fog_table; p.z_bias=old.z_bias;
++        p.uniform_chain_valid=false;
++    }
+     // GL thread.
+     void link_program(Program& p) {
+         const auto start = std::chrono::steady_clock::now();
+         static const bool diagnostics = std::getenv("COLO_PROGRAM_STATS") != nullptr;
+         const bool share = limits.share_exact_programs && p.plan->fast;
+-        const auto key = (diagnostics || share) ? program_cache->key(p.plan->vertex, p.plan->fragment) : 0;
++        const auto key = (diagnostics || share || prelinked.size()) ? program_cache->key(p.plan->vertex, p.plan->fragment) : 0;
+         if (share) {
+             auto range = linked_aliases.equal_range(key);
+             for (auto i = range.first; i != range.second; ++i) {
+@@ -1352,8 +1538,13 @@
+             }
+         }
+         const bool linked = !p.name;
++        const bool owner_valid = !linked && p.shared && p.shared->owner && p.shared->owner->name==p.name;
+         if (linked) {
+-            p.name = gx::link_program(p.plan->vertex, p.plan->fragment, *program_cache);
++            p.name=prelinked.take(key,p.plan->vertex,p.plan->fragment);
++            if(p.name) {
++                ++prelink_hits;
++                if(prelink_hits==1 || prelink_hits%16==0)std::fprintf(stderr,"PK prelink: %u exact-source hits, %zu remain\n",prelink_hits,prelinked.size());
++            } else p.name = gx::link_program(p.plan->vertex, p.plan->fragment, *program_cache);
+             if (share && linked_aliases.size() < 1024) {
+                 // Allocation failure simply keeps the original, independently owned program.
+                 try {
+@@ -1375,6 +1566,14 @@
+ 
+         if (program_list) program_list->record(p.words);
+         link_us += std::uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
++        if (owner_valid && alias_state_reuse()) {
++            // Link and static sampler/UBO bindings are already initialized for this name.
++            // Preserve original current-program side effect of link_program (warm callers use it too).
++            glUseProgram(p.name);
++            carry_alias_uniforms(p,*p.shared->owner);
++            gl_check("direct GX alias program");
++            return;
++        }
+         const auto block = glGetUniformBlockIndex(p.name, "GXTransform");
+         if (block == GL_INVALID_INDEX) throw std::runtime_error("missing GX transform uniform block");
+         glUniformBlockBinding(p.name, block, 0); glUseProgram(p.name);
+@@ -1471,7 +1670,7 @@
+                 if (other->instanced == oldest->get()) other->instanced = nullptr;
+             }
+             if (batch.program == oldest->get()) batch.valid = false;
+-            for (auto& ways : state_plans) for (auto& cached : ways) if (cached.program == oldest->get()) cached.program = nullptr;
++            if(!identity_eviction())for (auto& ways : state_plans) for (auto& cached : ways) if (cached.program == state_identity(**oldest)) cached.program = 0;
+             forget_program(oldest->get());
+             // Queued segments may still draw with it; the GL thread deletes it after them.
+             std::shared_ptr<Program> retired(oldest->release());
+@@ -3708,13 +3907,19 @@
+                 return;
+             }
+             if (r.program->shared && r.program->shared->owner != r.program) {
+-                if (r.program->shared->owner) ++alias_switches;
+-                invalidate_alias_uniforms(*r.program);
++                auto* old=r.program->shared->owner;
++                if (old) ++alias_switches;
++                const bool eligible=old && old->name==r.program->name;
++                const bool carry=eligible && alias_state_reuse();
++                if (carry) carry_alias_uniforms(*r.program,*old);
++                else invalidate_alias_uniforms(*r.program);
+                 r.program->shared->owner = r.program;
+-                // Context bindings are not per-program. Re-establish the complete
+-                // state after switching independent recording plans sharing uniforms.
+-                texture_current = 0; bound.fill(~0u); bound_samplers.fill(~0u);
+-                bound_blocks = {no_block, no_block, no_block}; latches = {{~0u, ~0u, ~0u}};
++                // Independently recorded texture deltas cannot carry over; evaluate every
++                // relevant map. Actual context binding names/ranges are still current
++                // because alias uniform operations never modify context texture or UBO bindings.
++                texture_current = 0;
++                if (!carry) { bound.fill(~0u); bound_samplers.fill(~0u); bound_blocks = {no_block, no_block, no_block}; }
++                latches = {{~0u, ~0u, ~0u}};
+                 raster_current = false; run = ~0u; bound_vao = ~0u;
+             }
+             if (program != r.program) {
+@@ -3835,6 +4040,7 @@
+ GlesDirect::GlesDirect(GlesDirectLimits limits, FramebufferFetch fetch, Target target)
+     : impl_(std::make_unique<Impl>(limits, fetch, std::move(target))) {}
+ GlesDirect::~GlesDirect() = default;
++void GlesDirect::prepare_present_names(){impl_->prepare_present_names();}
+ void GlesDirect::draw(const State& state, const Draw& draw, MemoryReader& memory, TextureCmprModel cmpr) {
+     impl_->draw(state, draw, memory, cmpr);
+ }
+--- a/include/starlet/gx/gles/direct.hpp
++++ b/include/starlet/gx/gles/direct.hpp
+@@ -250,6 +250,8 @@
+     // GL thread: links one of the renderer's own programs through the cache in program_cache/internal.
+     // words, unless empty, adds it to programs.list so that the next run builds it before its first use.
+     unsigned link_internal(const std::vector<std::uint32_t>& words, const std::string& vertex, const std::string& fragment);
++    // Context owner: reserve unbound buffer names before potentially blocking presentation.
++    void prepare_present_names();
+     void flush();
+     // As flush(), but the draws recorded since the last flush are not rendered. Their textures,
+     // programs and geometry still reach the GL side, so later draws find the caches as recorded.
+--- a/src/gx/direct.cpp
++++ b/src/gx/direct.cpp
+@@ -1,6 +1,7 @@
+ #include "starlet/gx/direct.hpp"
+ 
+ #include <cstring>
++#include <tuple>
+ 
+ namespace starlet::gx {
+ namespace {
+@@ -214,8 +215,64 @@
+     return true;
+ }
+ 
+-DirectProgramResult plan_direct_program(const State& state, const VertexLayout& layout, FramebufferFetch fetch, DirectShading shading,
+-                                        bool batched, std::uint8_t latched_normal, bool instanced, std::uint32_t batched_options) {
++
++namespace {
++template<class T> bool equation_eq(const TevEquation<T>& a,const TevEquation<T>& b) {
++    return std::tie(a.inputs,a.operation,a.bias,a.scale,a.clamp,a.destination)==std::tie(b.inputs,b.operation,b.bias,b.scale,b.clamp,b.destination);
++}
++bool konst_eq(const TevKonstSelection& a,const TevKonstSelection& b) {
++    return std::tie(a.kind,a.index,a.component)==std::tie(b.kind,b.index,b.component);
++}
++bool tev_eq(const TevPipeline& a,const TevPipeline& b) {
++    if(std::tie(a.stage_count,a.alpha_compare,a.alpha_logic,a.z_texture_op,a.z_texture_type,a.disabled_texture)!=
++       std::tie(b.stage_count,b.alpha_compare,b.alpha_logic,b.z_texture_op,b.z_texture_type,b.disabled_texture))return false;
++    for(unsigned i=0;i<a.stages.size();++i){
++      const auto& x=a.stages[i];const auto& y=b.stages[i];
++      if(!equation_eq(x.color,y.color)||!equation_eq(x.alpha,y.alpha)||!konst_eq(x.color_konst,y.color_konst)||!konst_eq(x.alpha_konst,y.alpha_konst)||
++         std::tie(x.texture_swap,x.raster_swap,x.raster,x.texture_map,x.texture_coord,x.texture_enabled)!=
++         std::tie(y.texture_swap,y.raster_swap,y.raster,y.texture_map,y.texture_coord,y.texture_enabled))return false;
++    }
++    return true;
++}
++bool transform_eq(const TransformPipeline&a,const TransformPipeline&b){
++  if(std::tie(a.color_count,a.texgen_count,a.computed_colors,a.raster_colors,a.normal_components,a.vertex_colors,a.vertex_texcoords,a.orthographic,a.dual_texture,a.clipping_disabled,a.latched_normal)!=
++     std::tie(b.color_count,b.texgen_count,b.computed_colors,b.raster_colors,b.normal_components,b.vertex_colors,b.vertex_texcoords,b.orthographic,b.dual_texture,b.clipping_disabled,b.latched_normal))return false;
++  for(unsigned i=0;i<a.channels.size();++i){
++    const auto& x=a.channels[i];const auto& y=b.channels[i];
++    if(std::tie(x.enabled,x.material_vertex,x.ambient_vertex,x.light_mask,x.diffuse,x.attenuation)!=std::tie(y.enabled,y.material_vertex,y.ambient_vertex,y.light_mask,y.diffuse,y.attenuation))return false;
++  }
++  for(unsigned i=0;i<a.texgens.size();++i){
++    const auto& x=a.texgens[i];const auto& y=b.texgens[i];
++    if(std::tie(x.type,x.source_row,x.input_abc1,x.projected,x.normalize,x.post_row,x.emboss_source,x.emboss_light)!=std::tie(y.type,y.source_row,y.input_abc1,y.projected,y.normalize,y.post_row,y.emboss_source,y.emboss_light))return false;
++  }
++  return true;
++}
++bool indirect_eq(const IndirectSnapshot&a,const IndirectSnapshot&b){
++  // Matrix coefficients and state_revision are captured from live state, not shader identity.
++  if(a.lookup_mask!=b.lookup_mask)return false;
++  for(unsigned i=0;i<a.lookups.size();++i){
++    const auto& x=a.lookups[i];const auto& y=b.lookups[i];
++    if(std::tie(x.map,x.coordinate,x.shift_s,x.shift_t)!=std::tie(y.map,y.coordinate,y.shift_s,y.shift_t))return false;
++  }
++  for(unsigned i=0;i<a.stages.size();++i){
++    const auto& x=a.stages[i];const auto& y=b.stages[i];
++    if(std::tie(x.lookup,x.matrix,x.bias,x.wrap_s,x.wrap_t,x.format,x.lod_unmodified)!=std::tie(y.lookup,y.matrix,y.bias,y.wrap_s,y.wrap_t,y.format,y.lod_unmodified))return false;
++  }
++  return true;
++}
++bool source_dependencies_equal(const DirectProgram&a,const DirectProgram&b){
++    // The caller separately exact-compares canonical words, including wide registers, fetch, variant.
++    // Keep this explicit field guard in addition; every fast GLSL generator argument is covered.
++    return a.fast&&b.fast && !b.vertex.empty()&&!b.fragment.empty() &&
++        std::tie(a.maps,a.rgba6,a.needs_fetch,a.early_depth,a.constant_alpha,a.batched,a.batched_options,a.vertex_materials,a.instanced,a.affine,a.biased_maps,a.fog,a.z_texture.op,a.z_texture.type,a.z_texture.depth)==
++        std::tie(b.maps,b.rgba6,b.needs_fetch,b.early_depth,b.constant_alpha,b.batched,b.batched_options,b.vertex_materials,b.instanced,b.affine,b.biased_maps,b.fog,b.z_texture.op,b.z_texture.type,b.z_texture.depth)&&
++        transform_eq(a.transform,b.transform)&&tev_eq(a.tev,b.tev)&&indirect_eq(a.indirect,b.indirect);
++}
++} // namespace
++
++DirectProgramResult plan_direct_program_source_cached(const State& state, const VertexLayout& layout, FramebufferFetch fetch, DirectShading shading,
++                                        bool batched, std::uint8_t latched_normal, bool instanced, std::uint32_t batched_options, const DirectProgram* cached, bool* used_cached) {
++    if(used_cached)*used_cached=false;
+     auto fail = [](DrawError error, const std::string& message) { return DirectProgramResult{reject(error, message), {}}; };
+     auto p = std::make_shared<DirectProgram>();
+     const auto tev = capture_tev(state);
+@@ -275,6 +332,11 @@
+         const bool vertex_fog = batched_options & batched_vertex_fog;
+         if (vertex_fog && (!(p->fog & 7) || (p->fog & 16) || p->z_texture.op))
+             return fail(DrawError::unsupported_state, "vertex fog needs fog without range adjustment or a Z texture");
++        if(cached && source_dependencies_equal(*p,*cached)) {
++            p->vertex=cached->vertex; p->fragment=cached->fragment;
++            if(used_cached)*used_cached=true;
++            return {{},std::move(p)};
++        }
+         const auto vertex = generate_transform_glsl(p->transform, TransformArithmetic::float32_candidate_v1, true, batched, p->affine, true,
+                                                     instanced, vertex_fog ? p->fog : 0);
+         if (!vertex) return fail(DrawError::transform, vertex.status.message);
+@@ -305,6 +367,10 @@
+     return {{}, std::move(p)};
+ }
+ 
++DirectProgramResult plan_direct_program(const State& state,const VertexLayout& layout,FramebufferFetch fetch,DirectShading shading,
++                                        bool batched,std::uint8_t latched_normal,bool instanced,std::uint32_t batched_options){
++    return plan_direct_program_source_cached(state,layout,fetch,shading,batched,latched_normal,instanced,batched_options,nullptr,nullptr);
++}
+ DrawStatus plan_direct_raster(const State& state, const DirectProgram& program, DirectRasterState& out,
+                               GuardBand guard_band, FractionalViewport fractional) {
+     const auto raster = capture_raster(state);
+--- a/src/gx/gles/renderer.cpp
++++ b/src/gx/gles/renderer.cpp
+@@ -2777,6 +2777,7 @@
+     if (g.presentation.running) throw std::logic_error("the EFB cannot be presented from a presentation thread");
+     g.execute([&g, width, height] {
+         try {
++            if(g.direct)g.direct->prepare_present_names();
+             g.retire_frames();
+             glDisable(GL_SCISSOR_TEST); glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+             glBindFramebuffer(GL_READ_FRAMEBUFFER, g.framebuffer); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+@@ -3131,6 +3132,7 @@
+     const int w = int(std::min<long>(width, height * across / down)), h = int(w * down / across),
+               left = (width - w) / 2, bottom = (height - h) / 2;
+     try {
++        if(g.direct)g.direct->prepare_present_names();
+         const bool threaded = g.presentation.running;
+         Presentation::Frame shown;
+         shown.source_width = int(f.width); shown.source_height = int(f.height);
+--- a/src/gx/texture.cpp
++++ b/src/gx/texture.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include <algorithm>
+ #include <cstring>
++#include <cstdlib>
+ #include <limits>
+ #include <stdexcept>
+ 
+@@ -138,6 +139,46 @@
+         return colors[(y / 4) * 2 + x / 4][(block[4 + y % 4] >> (6 - 2 * (x % 4))) & 3];
+     });
+ }
++using CmprPalette=std::array<Color,4>;
++CmprPalette cmpr_palette_exact(const uint8_t* block,TextureCmprModel model){
++    const unsigned a=be16(block),b=be16(block+2);
++    CmprPalette p{};
++    p[0]=rgb565(a);p[1]=rgb565(b);
++    p[2][3]=255;p[3][3]=a<=b?0:255;
++    for(unsigned k=0;k<3;k++){
++      unsigned x=p[0][k],y=p[1][k];
++      if(a<=b){
++        p[2][k]=uint8_t((x+y)/2);
++        p[3][k]=model==TextureCmprModel::s3tc_candidate_v1?0:p[2][k];
++      }else if(model==TextureCmprModel::gx_candidate_v1){
++        p[2][k]=uint8_t((5*x+3*y)/8);p[3][k]=uint8_t((3*x+5*y)/8);
++      }else{
++        p[2][k]=uint8_t((2*x+y)/3);p[3][k]=uint8_t((x+2*y)/3);
++      }
++    }
++    return p;
++}
++inline void cmpr_row_scalar(uint8_t* dst,const CmprPalette& p,uint8_t bits,unsigned cols){
++    if(cols==4){
++      memcpy(dst,p[bits>>6].data(),4);memcpy(dst+4,p[(bits>>4)&3].data(),4);
++      memcpy(dst+8,p[(bits>>2)&3].data(),4);memcpy(dst+12,p[bits&3].data(),4);
++    }else for(unsigned x=0;x<cols;x++)memcpy(dst+x*4,p[(bits>>(6-2*x))&3].data(),4);
++}
++
++void decode_cmpr_blocks_scalar(TextureLevel& level,const uint8_t* source,TextureCmprModel model){
++    const unsigned w=level.width,h=level.height;const size_t stride=size_t(w)*4;
++    const auto*tile=source+level.source_offset;auto*rgba=level.rgba.data();
++    for(unsigned by=0;by<h;by+=8)for(unsigned bx=0;bx<w;bx+=8,tile+=32){
++      for(unsigned dy=0;dy<8&&by+dy<h;dy+=4)for(unsigned dx=0;dx<8&&bx+dx<w;dx+=4){
++        unsigned rows=std::min(4u,h-by-dy),cols=std::min(4u,w-bx-dx);
++        auto*out=rgba+size_t(by+dy)*stride+size_t(bx+dx)*4;
++        const auto*b=tile+((dy/4)*2+dx/4)*8;
++        const auto palette=cmpr_palette_exact(b,model);
++        for(unsigned y=0;y<rows;y++)cmpr_row_scalar(out+y*stride,palette,b[4+y],cols);
++      }
++    }
++}
++static bool fast_cmpr_decode(){static const bool on=[] {const char* m=std::getenv("COLO_TEXTURE_DECODE_FAST");return !m||std::strcmp(m,"0")!=0;}();return on;}
+ template<TextureFormat Format, unsigned TW, unsigned TH> void decode_indexed(TextureLevel& level, const std::uint8_t* source,
+                                                                              const std::vector<Color>& colors) {
+     decode_level<TW, TH, 32>(level, source, [&](const std::uint8_t* tile, unsigned n, unsigned, unsigned) {
+@@ -154,7 +195,7 @@
+     case TextureFormat::rgb565: decode_direct<TextureFormat::rgb565, 4, 4, 32>(level, source); break;
+     case TextureFormat::rgb5a3: decode_direct<TextureFormat::rgb5a3, 4, 4, 32>(level, source); break;
+     case TextureFormat::rgba8: decode_direct<TextureFormat::rgba8, 4, 4, 64>(level, source); break;
+-    case TextureFormat::cmpr: decode_cmpr(level, source, model); break;
++    case TextureFormat::cmpr: if(fast_cmpr_decode())decode_cmpr_blocks_scalar(level,source,model);else decode_cmpr(level, source, model); break;
+     case TextureFormat::ci4: decode_indexed<TextureFormat::ci4, 8, 8>(level, source, colors); break;
+     case TextureFormat::ci8: decode_indexed<TextureFormat::ci8, 8, 4>(level, source, colors); break;
+     case TextureFormat::ci14x2: decode_indexed<TextureFormat::ci14x2, 4, 4>(level, source, colors); break;
+--- /dev/null
++++ b/src/gx/gles/geometry_merge.hpp
+@@ -0,0 +1,31 @@
++#pragma once
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <limits>
++#include <vector>
++namespace pk_geometry {
++inline std::uint64_t fast_hash(const std::uint8_t* p,std::size_t n) {
++    constexpr std::uint64_t prime=0x9e3779b97f4a7c15ull;
++    std::uint64_t h=std::uint64_t(n)*prime;
++    while(n>=8){std::uint64_t word;std::memcpy(&word,p,8);h=(h^word)*prime;h=(h<<27)|(h>>37);p+=8;n-=8;}
++    std::uint64_t tail=0;if(n)std::memcpy(&tail,p,n);h=(h^tail)*prime;
++    h^=h>>30;h*=0xbf58476d1ce4e5b9ull;h^=h>>27;h*=0x94d049bb133111ebull;return h^(h>>31);
++}
++template<class Hash> bool merge(std::vector<std::uint8_t>& verts,std::vector<std::uint32_t>& indices,std::size_t stride,Hash hash) {
++    if(!stride)return false;const std::size_t count=verts.size()/stride;
++    if(count<2)return true; if(count>0x7fffffffu)return false;
++    // <=50% load, no node allocation. Slots store only stable first-occurrence indices.
++    struct Slot {std::uint64_t hash=0;std::uint32_t index=~0u;};
++    std::size_t capacity=1;while(capacity<count*2)capacity*=2;
++    if(capacity>std::vector<Slot>().max_size())return false;
++    std::vector<Slot> slots(capacity);std::vector<std::uint32_t> remap(count);const auto mask=capacity-1;
++    std::size_t kept=0;
++    for(std::size_t v=0;v<count;++v){const auto* record=verts.data()+v*stride;const auto key=hash(record,stride);auto at=std::size_t(key)&mask;std::uint32_t found;
++        for(;;){auto& slot=slots[at];if(slot.index==~0u){found=std::uint32_t(kept);if(kept!=v)std::memcpy(verts.data()+kept*stride,record,stride);slot.hash=key;slot.index=found;++kept;break;}
++            if(slot.hash==key&&!std::memcmp(verts.data()+std::size_t(slot.index)*stride,record,stride)){found=slot.index;break;}at=(at+1)&mask;}
++        remap[v]=found;
++    }
++    if(kept!=count){verts.resize(kept*stride);for(auto& i:indices)i=remap[i];}return true;
++}
++}
+--- /dev/null
++++ b/src/gx/gles/name_refill_wait.hpp
+@@ -0,0 +1,13 @@
++#pragma once
++#include <chrono>
++#include <condition_variable>
++#include <mutex>
++namespace pk_name_refill {
++// Existing ordered refill remains responsible for glGen. Wait only for its actual names,
++// not a redundant barrier behind unrelated rendering. Bounded failure fallback is caller's old path.
++template<class Ready>
++bool wait_existing(std::condition_variable& changed,std::unique_lock<std::mutex>& lock,Ready ready,
++                   std::chrono::milliseconds budget=std::chrono::milliseconds(100)){
++    return changed.wait_for(lock,budget,ready);
++}
++}
+--- /dev/null
++++ b/src/gx/gles/prelink_pool.hpp
+@@ -0,0 +1,23 @@
++#pragma once
++#include <cstdint>
++#include <string>
++#include <vector>
++#include <utility>
++#include <cstddef>
++namespace coloqa {
++class PrelinkPool {
++ struct Entry{std::uint64_t key;std::string v,f;unsigned name;};
++ std::vector<Entry> entries_;
++ std::size_t bytes_=0;
++ static constexpr std::size_t max_entries_=96, max_bytes_=8*1024*1024;
++public:
++ bool full()const{return entries_.size()>=max_entries_||bytes_>=max_bytes_;}
++ std::size_t size()const{return entries_.size();}
++ std::size_t bytes()const{return bytes_;}
++ bool can_add(std::string const&v,std::string const&f)const{return !full()&&v.size()<=max_bytes_-bytes_&&f.size()<=max_bytes_-bytes_-v.size();}
++ bool has(std::uint64_t k,std::string const&v,std::string const&f)const{for(auto const&e:entries_)if(e.key==k&&e.v==v&&e.f==f)return true;return false;}
++ bool add(std::uint64_t k,std::string const&v,std::string const&f,unsigned n){if(!n||!can_add(v,f)||has(k,v,f))return false;entries_.push_back({k,v,f,n});bytes_+=v.size()+f.size();return true;}
++ unsigned take(std::uint64_t k,std::string const&v,std::string const&f){for(std::size_t i=0;i<entries_.size();++i){auto&e=entries_[i];if(e.key!=k||e.v!=v||e.f!=f)continue;auto n=e.name;bytes_-=e.v.size()+e.f.size();if(i+1!=entries_.size())e=std::move(entries_.back());entries_.pop_back();return n;}return 0;}
++ template<class Drop> void clear(Drop drop){for(auto&e:entries_)drop(e.name);entries_.clear();bytes_=0;}
++};
++}

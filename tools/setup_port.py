@@ -46,11 +46,14 @@ def validate_elf(path, shared=False):
         fail(f"{path}: expected {'shared library' if shared else 'executable'}.")
     print(f"ARM64 ELF header OK: {path}")
 
-def prepared_pk():
-    if (ROOT / "deps").exists():
-        run(sys.executable, ROOT / "tools/prepare.py", "--verify")
+def prepared_pk(checkpoint):
+    variant = "zyper-checkpoint" if checkpoint else "normal"
+    deps = ROOT / ("deps-zyper-checkpoint" if checkpoint else "deps")
+    if deps.exists():
+        run(sys.executable, ROOT / "tools/prepare.py", "--variant", variant, "--verify")
     else:
-        run(sys.executable, ROOT / "tools/prepare.py")
+        run(sys.executable, ROOT / "tools/prepare.py", "--variant", variant)
+    return deps
 
 def build(args, need_overlay):
     if platform.system() != "Linux":
@@ -61,10 +64,10 @@ def build(args, need_overlay):
     for tool in ("git", "cmake", "ninja"):
         if not shutil.which(tool):
             fail(f"Missing build tool: {tool}")
-    prepared_pk()
+    deps = prepared_pk(args.zyper_checkpoint)
     from hashlib import sha256
     toolchain = args.toolchain or (None if native else ROOT / "cmake/arm64-linux-gnu.cmake")
-    signature = (str(toolchain), str(args.arm64_prefix), platform.machine(), os.environ.get("CC", ""),
+    signature = (str(toolchain), str(args.arm64_prefix), args.zyper_checkpoint, platform.machine(), os.environ.get("CC", ""),
                  os.environ.get("CXX", ""), os.environ.get("CFLAGS", ""), os.environ.get("CXXFLAGS", ""))
     key = sha256(repr(signature).encode() + (toolchain.read_bytes() if toolchain else b"")).hexdigest()[:12]
     common = ["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release"]
@@ -75,7 +78,8 @@ def build(args, need_overlay):
     runtime = args.runtime
     if not runtime:
         target = ROOT / ("build-arm64-" + key)
-        run("cmake", "-S", ROOT, "-B", target, *common)
+        run("cmake", "-S", ROOT, "-B", target, *common,
+            f"-DPK_ZYPER_CHECKPOINT={'ON' if args.zyper_checkpoint else 'OFF'}")
         run("cmake", "--build", target, "--target", TARGET, "--parallel", args.jobs)
         runtime = target / TARGET
     overlay = args.overlay
@@ -86,7 +90,7 @@ def build(args, need_overlay):
             prefix = args.arm64_prefix
             env["PKG_CONFIG_LIBDIR"] = ":".join(str(p) for p in
                 (prefix / "lib/aarch64-linux-gnu/pkgconfig", prefix / "share/pkgconfig"))
-        run("cmake", "-S", ROOT / "deps/overlay", "-B", target, *common,
+        run("cmake", "-S", deps / "overlay", "-B", target, *common,
             "-DSPO_BUILD_PRELOAD=ON", "-DSPO_BUILD_TESTS=OFF", "-DSPO_BUILD_EXAMPLES=OFF", env=env)
         run("cmake", "--build", target, "--target", "spo_preload", "--parallel", args.jobs, env=env)
         overlay = target / "libspo_preload.so"
@@ -104,6 +108,7 @@ test -x "./@TARGET@" && test -r "./@DISC@" && test -r "./@CFG@" || {
 }
 mkdir -p "$saves" "$root/cache"
 @EXTRA@
+@CHECKPOINT@
 export SDL_AUDIODRIVER="${SDL_AUDIODRIVER:-alsa}" SDL_JOYSTICK_HIDAPI=0
 export GCRT_VI=lock MESA_SHADER_CACHE_DIR="$root/cache" XDG_CACHE_HOME="$root/cache"
 export COLO_REQUIRE_PHYSICAL_DISPLAY=1 COLO_GX_DONE_FLUSH=1 COLO_ADAPTIVE_DRAW=1 COLO_GAPP_IDLE=1
@@ -111,9 +116,15 @@ export STARLET_EARLY_AX_ASYNC=1 GCRT_REVERB=sync
 export COLO_AUDIO_BUFFER_MS=240 COLO_AUDIO_PREFILL_MS=120 COLO_AUDIO_DRIFT_FIX=1 COLO_AUDIO_RECOVERY=1
 # Byte-identical immutable geometry and shader-plan reuse; no rendering-quality change.
 if [ "${PK_RENDER_OPTIMIZATIONS:-1}" = 0 ]; then
-    unset COLO_SHADER_ALIAS COLO_GEOMETRY_RELOCATE
+    unset COLO_SHADER_ALIAS COLO_GEOMETRY_RELOCATE COLO_STATE_PRELINK_LIST COLO_CPU_PLAN_PRIORITY_LIST
+    export COLO_GEOMETRY_TABLE=0 COLO_TEXTURE_DECODE_FAST=0 COLO_ALIAS_STATE_REUSE=0 COLO_GL_NAME_POOL=0 COLO_STATE_PLAN_IDENTITY=0 COLO_NAME_WAIT_EXISTING=0 COLO_NAME_PRE_PRESENT=0 COLO_CPU_PLAN_PREWARM=0
 else
     export COLO_SHADER_ALIAS=1 COLO_GEOMETRY_RELOCATE=256
+    export COLO_GEOMETRY_TABLE=1 COLO_TEXTURE_DECODE_FAST=1 COLO_ALIAS_STATE_REUSE=1 COLO_GL_NAME_POOL=1 COLO_STATE_PLAN_IDENTITY=1 COLO_NAME_WAIT_EXISTING=1 COLO_NAME_PRE_PRESENT=1
+    # Only locally generated cache descriptions, never supplied game data.
+    if [ "${PK_LOCAL_SHADER_PREWARM:-0}" = 1 ] && [ -s "$root/cache/programs.list" ]; then
+        export COLO_STATE_PRELINK_LIST="$root/cache/programs.list" COLO_STATE_PRELINK_DISK=1 COLO_CPU_PLAN_PREWARM=1
+    fi
 fi
 exec "./@TARGET@" "$root/@DISC@" "$saves" "$root/cache" --draw-rate 30 >"$root/last-run.log" 2>&1
 """
@@ -131,6 +142,8 @@ def main():
     p.add_argument("--config", type=Path, help="alternate matching config for --runtime only")
     p.add_argument("--overlay", type=Path, help="optional existing local ARM64 RG28XX preload")
     p.add_argument("--check", action="store_true", help="validate input headers only; no copy/build")
+    p.add_argument("--zyper-checkpoint", action="store_true",
+                   help="optional experimental ZyperOS save-state build; GKD Pixel 2 only")
     args = p.parse_args()
     for name, value in vars(args).items():
         if isinstance(value, Path):
@@ -138,6 +151,11 @@ def main():
     output = args.output
     if output.exists() or output == ROOT or ROOT in output.parents or not output.parent.is_dir():
         fail("Use a new output directory outside the repo; create its parent first.")
+    if args.zyper_checkpoint:
+        if args.device != "gkd-pixel2" or args.layout not in (None, "zyperos"):
+            fail("--zyper-checkpoint requires GKD Pixel 2 and ZyperOS layout.")
+        if args.runtime or args.overlay:
+            fail("--zyper-checkpoint requires building the matching runtime from source.")
     if args.config and not args.runtime:
         fail("--config is for an explicitly supplied --runtime only.")
     cfg = args.config or ROOT / "colosseum.cfg"
@@ -194,9 +212,25 @@ def main():
         shutil.copyfile(overlay, data / "controller-overlay.so")
         extra += ('\nexport SPO_CONFIG="$root/overlay.ini" SPO_PORT_NAME="PK Colosseum" SPO_SECOND_SCREEN=off SPO_PK_MENU_FALLBACK=1\n'
                   'export LD_PRELOAD="$root/controller-overlay.so$' + '{LD_PRELOAD:+:$LD_PRELOAD}"')
+    if args.zyper_checkpoint:
+        checkpoint = r'''# Optional firmware-owned state mode; no changes to firmware or whitelist made here.
+[ -n "${ZY_STATE_FDS:-}" ] || {
+    printf '%s\n' 'ZyperOS state mode unavailable. Add PK Colosseum.sh to portstates.txt and launch from the shelf, or build the normal variant.' >&2
+    exit 2
+}
+export LD_LIBRARY_PATH="/usr/lib/zyperos/states${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export GCRT_STATE_HEAP_TRIM=1 GCRT_STATE_GX_WORKER=1 GCRT_STATE_GL_WORKER=1 GCRT_STATE_BOUNDED_FINISH=1 GCRT_STATE_FINISH_BOUNDARIES=2 GCRT_STATE_ASYNC_PRESENT=1 GCRT_PRESENT_INLINE=1
+'''
+    else:
+        checkpoint = r'''# Normal port: no firmware checkpoint support.
+[ -z "${ZY_STATE_FDS:-}" ] || {
+    printf '%s\n' 'This is the normal build. Remove its launcher from portstates.txt or build the optional checkpoint variant.' >&2
+    exit 2
+}
+'''
     launcher = LAUNCH
     for name, value in (("ROOT", root_line), ("TARGET", TARGET), ("DISC", disc),
-                        ("CFG", "colosseum.cfg"), ("EXTRA", extra)):
+                        ("CFG", "colosseum.cfg"), ("EXTRA", extra), ("CHECKPOINT", checkpoint)):
         launcher = launcher.replace("@" + name + "@", value)
     path = launches / (TITLE + ".sh")
     path.write_bytes(launcher.encode())

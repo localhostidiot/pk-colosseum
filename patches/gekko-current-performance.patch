@@ -1,0 +1,10 @@
+--- a/frontend/src/frontend.cpp
++++ b/frontend/src/frontend.cpp
+@@ -790,6 +790,7 @@
+     limits.direct.snapshot_scale = 1;
+     limits.direct.share_exact_programs = std::getenv("COLO_SHADER_ALIAS") != nullptr;
+     limits.direct.program_cache = cache;
++    if (std::getenv("COLO_STATE_PRELINK_LIST")) limits.direct.background_programs = false;
+     limits.direct.program_lists = {cache + "/programs.list"};
+     if (const std::string shipped = shipped_program_list(); !shipped.empty()) limits.direct.program_lists.push_back(shipped);
+     static sg::GlesRenderer renderer(limits);

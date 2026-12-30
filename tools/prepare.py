@@ -58,14 +58,20 @@ def state():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verify", action="store_true")
+    parser.add_argument("--variant", choices=("normal", "zyper-checkpoint"), default="normal")
     args = parser.parse_args()
+    global DEPS, CHECKOUTS, STAMP
+    DEPS = ROOT / ("deps-zyper-checkpoint" if args.variant == "zyper-checkpoint" else "deps")
+    CHECKOUTS = {"gekko": DEPS / "gekko", "starlet": DEPS / "starlet",
+                 "overlay": DEPS / "overlay", "zstd": DEPS / "starlet/third_party/zstd"}
+    STAMP = DEPS / "source-lock.json"
     if args.verify:
         if not STAMP.is_file() or json.loads(STAMP.read_text()) != state():
             raise SystemExit("Prepared dependencies differ from the pinned source. Use a fresh checkout.")
         print("Pinned sources and exact applied patches verified.")
         return
     if DEPS.exists():
-        raise SystemExit("deps/ already exists. Use a fresh checkout rather than overwriting source.")
+        raise SystemExit(f"{DEPS.name}/ already exists. Use --verify or a fresh checkout rather than overwriting source.")
     DEPS.mkdir()
     for name, url in URLS.items():
         directory = CHECKOUTS[name]
@@ -75,13 +81,16 @@ def main():
     for name in ("gekko", "starlet"):
         apply(CHECKOUTS[name], ROOT / "patches" / f"{name}-port.patch")
         apply(CHECKOUTS[name], ROOT / "patches" / f"{name}-gameplay.patch")
+        apply(CHECKOUTS[name], ROOT / "patches" / f"{name}-current-performance.patch")
+        if args.variant == "zyper-checkpoint":
+            apply(CHECKOUTS[name], ROOT / "patches" / f"{name}-zyper-checkpoint.patch")
         extra = ROOT / "patches/extra" / name
         if extra.is_dir():
             shutil.copytree(extra, CHECKOUTS[name], dirs_exist_ok=True)
     for name in ("spo-button-remap-quit-dpad.patch", "spo-pk-menu-fallback.patch"):
         apply(CHECKOUTS["overlay"], ROOT / "research/rg28xx-controller-overlay" / name)
     STAMP.write_text(json.dumps(state(), sort_keys=True, indent=2) + "\n")
-    print("Pinned source dependencies prepared.")
+    print(f"Pinned source dependencies prepared: {args.variant}.")
 
 if __name__ == "__main__":
     main()

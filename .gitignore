@@ -1,4 +1,5 @@
 /deps/
+/deps-zyper-checkpoint/
 /build/
 /build-*/
 /local/
@@ -24,3 +25,12 @@
 *.zip
 *.tar.gz
 __pycache__/
+
+*.state
+*.bmp
+*.png
+*.mp3
+*.ogg
+*.ciso
+
+/smoke-*/
